@@ -16,6 +16,7 @@ const { createProjects, migrateClients } = require('./projects');
 const { createImporter, importRoutes } = require('./importer');
 const { createInventory, migrateInventory } = require('./inventory');
 const { createAssets } = require('./assets');
+const { createProjectEvents } = require('./projectEvents');
 const { can, isTop, ROLES, ROLE_LABELS } = require('./permissions');
 
 const toInt = (v, fallback, max) => {
@@ -33,9 +34,13 @@ const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).cat
 const PUBLIC_BUG_FIELDS = { _id: 0, number: 1, title: 1, status: 1, fixedInVersion: 1, clientReportId: 1, createdAt: 1, updatedAt: 1 };
 
 // Answers that are never cached: time-sensitive, not JSON, or already cheap.
-const NO_CACHE = [/^\/stream$/, /^\/notifications\//, /^\/health$/, /^\/auth\/me$/, /^\/attendance\/today/, /^\/contact-submissions\/export\.csv$/, /^\/inventory\/(export\.(xlsx|pdf)|template\.csv)$/, /^\/assets\/labels\.pdf$/, /^\/projects\/[^/]+\/assets\/export\.xlsx$/, /^\/attachments\//];
+const NO_CACHE = [/^\/stream$/, /^\/notifications\//, /^\/health$/, /^\/auth\/me$/, /^\/attendance\/today/, /^\/contact-submissions\/export\.csv$/, /^\/inventory\/(export\.(xlsx|pdf)|template\.csv)$/, /^\/assets\/labels\.pdf$/, /^\/projects\/[^/]+\/assets\/export\.xlsx$/, /^\/attachments\//, /^\/event-photos\//];
 // Bug reports, releases and machines: the robots write these often, so they have their own generation.
 const ROBOT_AREA = /^\/(apps|bugs|attachments)(\/|$)/;
+// Project events, their timelines and photos, and each person's notifications: busy, so they have
+// their own generation too, and their writes do not empty the cache of everything else.
+const EVENTS_AREA = /^\/(project-events|event-photos|notifications\/inbox)(\/|$)|^\/projects\/[^/]+\/events(\/|$)/;
+const areaOf = (path) => (ROBOT_AREA.test(path) ? 'robot' : EVENTS_AREA.test(path) ? 'events' : 'main');
 
 // Changes that do not tell the open dashboards to reload: sign-ins, and the robots' heartbeats.
 const QUIET = [/^\/auth\/(login|logout)$/, /^\/apps\/[^/]+\/machines\/heartbeat$/];
@@ -65,7 +70,7 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   // dashboard's next read after a save never gets an older cached answer.
   api.use((req, res, next) => {
     if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
-    const name = ROBOT_AREA.test(req.path) ? 'robot' : 'main';
+    const name = areaOf(req.path);
     // Tell the open dashboards something changed (they reload through the API, with their own permissions).
     if (!QUIET.some((rx) => rx.test(req.path))) res.on('finish', () => { if (res.statusCode < 400) live.emit('change', { area: name }); });
     if (!cache.enabled) return next();
@@ -87,8 +92,10 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
     if (req.method !== 'GET' || !cache.enabled || NO_CACHE.some((rx) => rx.test(req.path))) return next();
     const gens = req.cacheGens !== undefined ? req.cacheGens : await cache.generations();
     if (!gens) return next();
-    const robot = ROBOT_AREA.test(req.path) || req.path === '/home' ? gens.robot : '-';
-    const key = `r:${gens.main}:${robot}:${req.user ? req.user._id : 'anon'}:${crypto.createHash('sha256').update(req.originalUrl).digest('hex')}`;
+    const area = areaOf(req.path);
+    const robot = area === 'robot' || req.path === '/home' ? gens.robot : '-';
+    const evs = area === 'events' || req.path === '/home' ? gens.events : '-';
+    const key = `r:${gens.main}:${robot}:${evs}:${req.user ? req.user._id : 'anon'}:${crypto.createHash('sha256').update(req.originalUrl).digest('hex')}`;
     const hit = await cache.get(key);
     if (hit) {
       res.set('Cache-Control', 'no-store');
@@ -436,6 +443,9 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   const projectsApi = createProjects({ db, config, requireUser: auth.requireUser });
   api.use(projectsApi.router);
   productionHooks.logToProject = projectsApi.svc.logToProject;
+  const projectEvents = createProjectEvents({ db, config, requireUser: auth.requireUser, live });
+  api.use(projectEvents.router);
+  projectsApi.svc.onProjectChanged = projectEvents.projectChanged;
   const importer = createImporter({ db, projectsSvc: projectsApi.svc, productionSvc: production.svc });
   api.use(importRoutes({ requireUser: auth.requireUser, importer }));
   // Assets first: its /inventory/projects must not be read as an inventory item id.
@@ -461,7 +471,8 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
       try {
         const u = await auth.userForSession(sid);
         if (!u) return close();
-        if (can(u, n.perm)) send('notify', { kind: n.kind, id: n.id, ref: n.ref, title: n.title, body: n.lines.filter(Boolean).join('\n') });
+        // Notifications for named people (project events) go to those people only.
+        if (n.userIds ? n.userIds.includes(u._id) && can(u, 'projects.view') : can(u, n.perm)) send('notify', { kind: n.kind, id: n.id, ref: n.ref, projectId: n.projectId, title: n.title, body: n.lines.filter(Boolean).join('\n') });
       } catch { /* the next ping tries again */ }
     };
     let beats = 0;
@@ -505,7 +516,7 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
         out.bugs[a._id] = { name: a.name, open: await bugs.countDocuments({ appId: a._id, status: { $in: M.OPEN_BUG_STATUSES } }), critical: await bugs.countDocuments({ appId: a._id, status: { $in: M.OPEN_BUG_STATUSES }, severity: { $in: ['critical', 'high'] } }) };
       }
     }
-    if (can(u, 'projects.view')) out.projects = await projectsApi.homeCounts(u);
+    if (can(u, 'projects.view')) { out.projects = await projectsApi.homeCounts(u); out.events = await projectEvents.homeCounts(u); }
     const people = await hr.scopeUsers(u);
     const pending = await db.collection('leave_requests').find({ status: 'pending', userId: { $in: people.map((p) => p._id) } }).toArray();
     const byId = new Map(people.map((p) => [p._id, p]));
@@ -550,6 +561,7 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   app.locals.migrate = async (log = console) => { await migrateClients(db, log); await migrateInventory(db, log); if (cache.enabled) await cache.bumpAll(); };
   app.locals.cache = cache;
   app.locals.live = live;
+  app.locals.projectEvents = projectEvents;
   return app;
 }
 

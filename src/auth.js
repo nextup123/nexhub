@@ -17,6 +17,11 @@
  *   PATCH /users/:id             role, team, title, active, HR records (founder, hr)
  *   POST  /users/:id/lead-powers { grant: true|false } give an employee lead powers or take them back (founder, hr, super user)
  *   POST  /users/:id/password    set a temporary password; they must change it at next sign-in (founder, hr)
+ *   DELETE /users/:id            { confirm: "<their full name>" } delete a person (founder, hr, super user). Suspending
+ *                                (switching off) stays as it was and can be undone; deleting cannot. The account can no
+ *                                longer sign in, leaves every list and project team, and its email is freed for reuse,
+ *                                but its name stays on everything it did, so history stays readable.
+ *   GET   /users?deleted=true    the people deleted so far: name, former email, when and by whom (founder, hr)
  *
  * Super user: a hidden account above Founder, made from SUPERUSER_EMAIL and SUPERUSER_PASSWORD in the
  * server's environment (ensureSuperuser, run at start). It can do everything, is left out of every list,
@@ -178,7 +183,8 @@ function createAuth({ db, config, cache = null }) {
     return { token, expiresAt };
   }
   // Hidden accounts (the super user) are never counted, listed or editable.
-  const VISIBLE = { hidden: { $ne: true } };
+  // Deleted people (since 1.14) are kept only so their name stays on their history.
+  const VISIBLE = { hidden: { $ne: true }, deleted: { $ne: true } };
 
   /** Creates, updates or switches off the hidden super user from the environment. Safe to run on every start. */
   async function ensureSuperuser(log = console) {
@@ -292,6 +298,11 @@ function createAuth({ db, config, cache = null }) {
 
   // ── People ──────────────────────────────────────────────────
   router.get('/users', requireUser('users.view'), wrap(async (req, res) => {
+    if (req.query.deleted === 'true') {
+      if (!can(req.user, 'users.delete')) return res.status(403).json({ error: 'Your role does not allow this' });
+      const gone = await users.find({ deleted: true, hidden: { $ne: true } }).sort({ deletedAt: -1 }).toArray();
+      return res.json({ users: gone.map((u) => ({ _id: u._id, name: u.name, role: u.role, team: u.team || '', title: u.title || '', formerEmail: u.formerEmail || '', deletedAt: u.deletedAt, deletedBy: u.deletedBy || '' })) });
+    }
     const filter = can(req.user, 'users.manage') && req.query.all === 'true' ? { ...VISIBLE } : { ...VISIBLE, active: { $ne: false } };
     const list = await users.find(filter).sort({ name: 1 }).toArray();
     res.json({ users: list.map((u) => publicUser(u, req.user)) });
@@ -362,6 +373,38 @@ function createAuth({ db, config, cache = null }) {
     await users.updateOne({ _id: target._id }, { $set: { passwordHash: hashPassword(temp), mustChangePassword: true, updatedAt: new Date() } });
     await sessions.deleteMany({ userId: target._id });
     res.json({ temporaryPassword: temp });
+  }));
+
+  // Delete a person for good (suspending is PATCH { active: false }). Asks for their full name as the confirmation.
+  router.delete('/users/:id', requireUser('users.delete'), wrap(async (req, res) => {
+    const target = await findVisible(req.params.id);
+    if (!target) return res.status(404).json({ error: 'Person not found' });
+    if (target._id === req.user._id) return res.status(400).json({ error: 'You cannot delete your own account' });
+    if (!roleAllowed(req.user, target.role)) return res.status(403).json({ error: 'Only a founder can delete a founder' });
+    if (str(req.body?.confirm, 80).toLowerCase().replace(/\s+/g, ' ') !== target.name.toLowerCase().replace(/\s+/g, ' ')) {
+      return res.status(400).json({ error: `To confirm, type their full name: ${target.name}` });
+    }
+    if (target.role === 'founder' && target.active !== false) {
+      const founders = await users.countDocuments({ ...VISIBLE, role: 'founder', active: { $ne: false } });
+      if (founders <= 1) return res.status(400).json({ error: 'There must be at least one active founder' });
+    }
+    const now = new Date();
+    const by = req.user.hidden ? 'Nextup' : req.user.name;
+    await users.updateOne({ _id: target._id }, { $set: {
+      deleted: true, active: false, deletedAt: now, deletedBy: by, deletedById: req.user._id,
+      formerEmail: target.email, email: `deleted-${target._id}@deleted.invalid`, // frees the email for a new account
+      passwordHash: '!', mustChangePassword: false, leadPowers: null, phone: '', updatedAt: now,
+    } });
+    await sessions.deleteMany({ userId: target._id });
+    // Off every project team (with a line in the project's history); everything they wrote keeps their name.
+    const projectsCol = db.collection('projects');
+    for (const p of await projectsCol.find({ 'team.userId': target._id }, { projection: { team: 1 } }).toArray()) {
+      await projectsCol.updateOne({ _id: p._id }, {
+        $set: { team: (p.team || []).filter((m) => m.userId !== target._id), updatedAt: now },
+        $push: { history: { at: now, by, text: `Left the team: ${target.name} (account deleted)` } },
+      });
+    }
+    res.json({ ok: true, deleted: { _id: target._id, name: target.name } });
   }));
 
   /** The person behind a session right now, or null (signed out, expired, switched off). */

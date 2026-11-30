@@ -9,7 +9,13 @@
  *   lead      runs a team: production, bug triage, website enquiries, their team's attendance and leave
  *   inventory view + export: everyone; add, edit, import: founder, hr, lead; delete: founder
  *   employee  their own attendance and leave, the calendar, production (updates the stages given to them),
- *             projects (read, log problems and site visits), bug reports (read and comment)
+ *             projects (read, log problems, site visits and project events), bug reports (read and comment)
+ *   intern    (since 1.14) like an employee: attendance, leave, calendar, projects and events, production
+ *             stages given to them, bug reports; but cannot register, move or return tagged assets
+ *
+ * Founders do not track attendance (since 1.14): they count as always present; they still take leave.
+ * Deleting people (since 1.14): founders, HR and the super user (users.delete). The account is removed
+ * from every list and cannot sign in again, but its name stays on everything it did (history stays readable).
  *
  * Lead powers (since 1.13): founders, HR and the super user can give one employee lead powers (a person
  * who leads a team but keeps the Employee role). They then get every permission a lead has (create and run
@@ -20,8 +26,10 @@
  * HR records (joining date, employee id, emergency contact) are founder + hr only (and the person),
  * and a colleague's leave reason is only seen by whoever approves it.
  */
-const ROLES = ['founder', 'hr', 'lead', 'employee'];
-const ROLE_LABELS = { founder: 'Founder', hr: 'HR', lead: 'Lead', employee: 'Employee' };
+const ROLES = ['founder', 'hr', 'lead', 'employee', 'intern'];
+const ROLE_LABELS = { founder: 'Founder', hr: 'HR', lead: 'Lead', employee: 'Employee', intern: 'Intern' };
+/** Roles that do not track attendance: always present (leave still works). */
+const NO_ATTENDANCE = ['founder'];
 // The secret super user (SUPERUSER_EMAIL / SUPERUSER_PASSWORD on the server): every permission, above
 // founders, and hidden from everyone else. Not in ROLES, so nobody can give this role to an account.
 const SUPERUSER = 'superuser';
@@ -30,7 +38,8 @@ const ALL = ROLES;
 const PERMISSIONS = {
   // people
   'users.view': ALL,                         // directory: name, role, team, title, work email and phone
-  'users.manage': ['founder', 'hr'],         // add people, change roles and teams, reset passwords, deactivate
+  'users.manage': ['founder', 'hr'],         // add people, change roles and teams, reset passwords, switch off (suspend)
+  'users.delete': ['founder'],               // delete a person for good (HR too, see below); their history stays
   'users.hr_records': ['founder', 'hr'],     // joining date, employee id, emergency contact
   'users.grant_lead': ['founder', 'hr'],     // give an employee lead powers, or take them back
   // attendance and leave
@@ -45,17 +54,17 @@ const PERMISSIONS = {
   'calendar.view': ALL,
   'calendar.manage': ['founder', 'hr', 'lead'],
   // production
-  'production.view': ['founder', 'lead', 'employee'],
+  'production.view': ['founder', 'lead', 'employee', 'intern'],
   'production.manage': ['founder', 'lead'],  // add units, change stages and dates, assign people
-  'production.update_assigned': ['founder', 'lead', 'employee'], // tick off stages given to you
+  'production.update_assigned': ['founder', 'lead', 'employee', 'intern'], // tick off stages given to you
   'production.delete': ['founder'],
   // projects: customer installations, their robots, problems, solutions and site visits
-  'projects.view': ['founder', 'lead', 'employee'],   // every project and its record; customer contact only for the project's team
+  'projects.view': ['founder', 'lead', 'employee', 'intern'],   // every project and its record; customer contact only for the project's team
   'projects.manage': ['founder', 'lead'],             // create, edit, team, robots, status
-  'projects.log': ['founder', 'lead', 'employee'],    // log problems, solutions, site visits, notes
+  'projects.log': ['founder', 'lead', 'employee', 'intern'],    // log problems, solutions, site visits, notes, project events
   'projects.delete': ['founder'],
   // clients: the companies the projects are for (company contacts like the site contact: managers and their project teams)
-  'clients.view': ['founder', 'lead', 'employee'],
+  'clients.view': ['founder', 'lead', 'employee', 'intern'],
   'clients.manage': ['founder', 'lead'],
   'clients.delete': ['founder'],
   // bulk import from spreadsheets (people, clients, projects, robots, equipment, past problems): the super user only
@@ -65,7 +74,7 @@ const PERMISSIONS = {
   'inventory.manage': ['founder', 'hr', 'lead'],      // add, edit, stock in/out, CSV import
   'inventory.delete': ['founder'],
   // assets: every part with its own tag, in a tree under a project (panel › relays, robot arm › bolts)
-  'assets.view': ['founder', 'lead', 'employee'],
+  'assets.view': ['founder', 'lead', 'employee', 'intern'],
   'assets.manage': ['founder', 'lead', 'employee'],   // register, take parts from stock, move, return, print labels
   'assets.delete': ['founder'],                       // remove a tag made by mistake
   // website enquiries (customer contact details)
@@ -73,8 +82,8 @@ const PERMISSIONS = {
   'enquiries.edit': ['founder', 'lead'],
   'enquiries.delete': ['founder'],
   // bug reports and releases of the two apps
-  'bugs.view': ['founder', 'lead', 'employee'],
-  'bugs.comment': ['founder', 'lead', 'employee'],
+  'bugs.view': ['founder', 'lead', 'employee', 'intern'],
+  'bugs.comment': ['founder', 'lead', 'employee', 'intern'],
   'bugs.triage': ['founder', 'lead'],
   'releases.publish': ['founder', 'lead'],
   'apps.manage': ['founder'],
@@ -97,5 +106,7 @@ const permissionsOf = (who) => {
 };
 /** The top of the company: founders, HR (same powers as a founder) and the super user. */
 const isTop = (user) => !!user && (user.role === 'founder' || user.role === 'hr' || user.role === SUPERUSER);
+/** Founders (and the super user) are always present: no check-in, no attendance record. */
+const tracksAttendance = (user) => !!user && !NO_ATTENDANCE.includes(user.role) && user.role !== SUPERUSER;
 
-module.exports = { ROLES, ROLE_LABELS, PERMISSIONS, SUPERUSER, can, permissionsOf, isTop, hasLeadPowers, rolesOf };
+module.exports = { ROLES, ROLE_LABELS, PERMISSIONS, SUPERUSER, NO_ATTENDANCE, can, permissionsOf, isTop, hasLeadPowers, rolesOf, tracksAttendance };

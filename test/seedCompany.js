@@ -22,6 +22,9 @@ const PEOPLE = [
   ['Kavya Iyer', 'employee', 'Software', 'Software Engineer', 'kavya'],
   ['Rohit Singh', 'lead', 'Sales', 'Sales Lead', 'rohit'],
   ['Deepak Joshi', 'employee', 'Quality', 'QA Engineer', 'deepak'],
+  ['Sara Thomas', 'employee', 'Purchase', 'Purchase Executive', 'sara'],
+  ['Kiran Patil', 'employee', 'Purchase', 'Stores In-charge', 'kiran'],
+  ['Tanvi Rao', 'intern', 'Software', 'Software Intern', 'tanvi'],
 ];
 
 async function seedCompany(db) {

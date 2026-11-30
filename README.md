@@ -237,12 +237,13 @@ on a team or given a build stage, and the dashboard cannot change, reset or swit
 
 ### Who sees what
 
-| | Founder | HR | Lead | Employee |
+| | Founder | HR | Lead | Employee (and Intern) |
 |---|---|---|---|---|
 | Directory (names, team, work email, phone) | ✓ | ✓ | ✓ | ✓ |
-| Add people, change roles, reset passwords | ✓ | ✓ | | |
+| Add people, change roles, reset passwords, switch off (suspend) | ✓ | ✓ | | |
+| Delete people for good (confirmed by typing their name) | ✓ | ✓ | | |
 | HR records (employee id, joining date, emergency contact) | ✓ | ✓ | own | own |
-| Own attendance and leave, company calendar | ✓ | ✓ | ✓ | ✓ |
+| Own attendance (founders: none, always present) and leave, company calendar | leave only | ✓ | ✓ | ✓ |
 | Team's attendance, approve team's leave | ✓ | ✓ | own team | |
 | Everyone's attendance, correct it, approve anyone's leave, holidays | ✓ | ✓ | | |
 | Add calendar events | ✓ | ✓ | ✓ | |
@@ -254,6 +255,9 @@ on a team or given a build stage, and the dashboard cannot change, reset or swit
 | Record a robot's software version | ✓ | ✓ | ✓ | ✓ (robots on a project) |
 | Customer contact at a project's site | ✓ | ✓ | ✓ | the project's team |
 | Log problems, solutions, site visits and notes | ✓ | ✓ | ✓ | ✓ (change or delete their own) |
+| Project events: raise, post updates and photos, tag people and departments | ✓ | ✓ | ✓ | ✓ |
+| Project events: assign people, edit | ✓ | ✓ | ✓ | whoever raised it and the person in charge |
+| Project events: delete | ✓ | ✓ | | |
 | Create projects, change team, robots, status | ✓ | ✓ | ✓ | |
 | Delete projects | ✓ | ✓ | | |
 | Robots in the build | ✓ | ✓ | ✓ | ✓ |
@@ -268,7 +272,7 @@ on a team or given a build stage, and the dashboard cannot change, reset or swit
 | Inventory: see every group, search, export PDF and Excel | ✓ | ✓ | ✓ | ✓ |
 | Inventory: add, edit, stock in/out, CSV import | ✓ | ✓ | ✓ | |
 | Inventory: delete items | ✓ | ✓ | | |
-| Assets: see and build project trees, take parts from stock, return, move, labels | ✓ | ✓ | ✓ | ✓ |
+| Assets: see and build project trees, take parts from stock, return, move, labels | ✓ | ✓ | ✓ | ✓ (Intern: see only) |
 | Assets: delete a tag made by mistake | ✓ | ✓ | | |
 
 (Inventory rows apply with `INVENTORY_OPEN=false`; while it is on, the inventory needs no sign-in.)
@@ -526,3 +530,57 @@ existing or new component. The stock line's history says "To PRJ-4 › Computer�
 `GET /inventory/projects` lists projects with their components for the picker. With `INVENTORY_OPEN` both work without
 a login (recorded as "Inventory app", or the `X-User-Name` header). A signed-in user needs `assets.manage`.
 `GET /inventory` now also returns `inProjects` per item: how many are out in projects with tags.
+
+## Release 1.14: project events, interns, deleting people, founders' attendance, richer QR labels
+
+### Project events (`src/projectEvents.js`)
+Jira-like work items inside a project: **commissioning, problem, repair, service, installation, inspection,
+training, or any custom type** (`type: custom` with `typeLabel`, e.g. "Calibration"). Each has a ref (`EVT-12`),
+a person in charge, people assigned, a status (open, in progress, waiting, resolved, closed), priority, due date,
+an optional robot, and a timeline that logs everything: updates, photos, status changes, assignments.
+
+- **Who assigns.** Read as: two people on every event can assign others to it, **whoever raised it and the
+  person in charge**, plus every lead, person with lead powers, founder, HR and the super user. People assigned
+  may change the status. Everyone who sees projects (interns too) can raise events, post updates and photos,
+  and tag people.
+- **Tagging.** An update can tag people and whole **departments** (the team field on People). Each person
+  tagged, and everyone in a tagged department, gets a notification: live in the open dashboard (and a desktop
+  notification if allowed) and in their **Events › For you** inbox. The people on the event hear about every
+  update. Nobody is notified about their own writing.
+- **Photos.** The dashboard makes each photo small before it is sent (about 1600 px JPEG, 150–400 KB instead of
+  4–8 MB from a phone, plus a 360 px preview). One photo per request, retried on a weak connection, never stored
+  twice. Lists and timelines only load previews.
+
+Routes: `GET /project-events/meta`, `GET|POST /projects/:id/events`, `GET /project-events?scope=mine|all&status=`,
+`GET|PATCH|DELETE /project-events/:id`, `GET /project-events/:id/log?before=`, `POST /project-events/:id/assign`,
+`POST /project-events/:id/log`, `POST /project-events/:id/photos`, `GET /event-photos/:id[?size=thumb]`,
+`GET /notifications/inbox`, `POST /notifications/inbox/read`. `/home` adds `events: { mine, unread }`.
+
+**Built for many writes.** The timeline is append-only (`event_log`, one small document per update, never a
+growing array, so a busy event never rewrites a big document). Timeline entries, notifications for a whole
+department, and the event's counters go through `src/writeBuffer.js`: writes arriving within 15 ms share one
+`insertMany` / `bulkWrite` (40 updates at once took a handful of round trips in the tests, none lost). Events
+have their own Redis cache generation, so their writes do not empty the cache of the rest of the hub, and
+their live "change" messages only redraw the pages that show events. Notifications expire after 120 days
+(TTL index). New collections: `project_events`, `event_log`, `event_photos`, `notifications` (indexes are made
+on start).
+
+### Founders and attendance
+Founders do not check in: they count as always present, are left out of the attendance board and month grid,
+and HR cannot mark their days. Leave works for them exactly as before.
+
+### Deleting people, and the Intern role
+`DELETE /users/:id { "confirm": "<their full name>" }` (founder, HR, super user; permission `users.delete`).
+Switching off (suspending) stays as it was and can be undone. Deleting cannot: they are signed out, cannot sign in,
+leave every list and project team (with a line in the project's history), and their email is freed for a new
+account. Their name stays on everything they did. `GET /users?deleted=true` lists who was deleted, when and by whom.
+You cannot delete yourself or the last founder.
+
+**Intern** is a new role: like an employee (attendance, leave, calendar, projects and events, production stages
+given to them, bug reports), but cannot register, move or return tagged assets. Leads approve their team's interns'
+leave. The bulk import accepts `Intern`.
+
+### QR labels with project details
+The label PDF now prints the part, project ref and name, client, and the assembly it sits in. The QR code holds
+the same in plain text (tag on the first line), so any phone camera shows where a part belongs without the hub,
+and scanning into the hub's tag search still finds the tag.

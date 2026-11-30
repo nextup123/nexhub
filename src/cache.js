@@ -10,10 +10,12 @@
  *
  * How it stays correct: every key includes a "generation". Any change (POST, PUT, PATCH, DELETE,
  * or the super user being set up at start) moves the generation on before its answer is sent, so
- * the next read can only find answers made after the change. Two generations, so the robots'
- * frequent reports (heartbeats, bug reports) do not throw away the dashboard's people and projects:
- *   main  : everything except bug reports, releases and machines
- *   robot : bug reports, releases, machines, update records (and /home, which counts bugs)
+ * the next read can only find answers made after the change. Three generations, so the robots'
+ * frequent reports (heartbeats, bug reports) and the busy project events do not throw away the
+ * dashboard's people and projects:
+ *   main   : everything else
+ *   robot  : bug reports, releases, machines, update records (and /home, which counts bugs)
+ *   events : project events, their timelines and photos, and each person's notifications (since 1.14)
  * An answer is cached per person, after their own permission checks passed, so roles apply exactly
  * as without the cache; a role change, a switched-off account or a sign-out is a change too.
  */
@@ -21,6 +23,7 @@
 const crypto = require('crypto');
 
 const OP_TIMEOUT_MS = 300;
+const GENS = ['main', 'robot', 'events'];
 const fresh = () => `${Date.now().toString(36)}${crypto.randomBytes(4).toString('hex')}`;
 const withTimeout = (p) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('cache timeout')), OP_TIMEOUT_MS).unref())]);
 
@@ -84,7 +87,7 @@ function createCache({ url = '', ttl = 60, log = console, store, prefix = 'nx:' 
   async function bumpAll() {
     if (!client) return;
     try {
-      await withTimeout(Promise.all([client.set(PREFIX + 'gen:main', fresh()), client.set(PREFIX + 'gen:robot', fresh())]));
+      await withTimeout(Promise.all(GENS.map((g) => client.set(PREFIX + 'gen:' + g, fresh()))));
       dirty = false;
     } catch { dirty = true; }
   }
@@ -94,11 +97,16 @@ function createCache({ url = '', ttl = 60, log = console, store, prefix = 'nx:' 
     if (!ready()) return null;
     if (dirty) { await bumpAll(); if (dirty) return null; }
     try {
-      let [main, robot] = await withTimeout(client.mGet([PREFIX + 'gen:main', PREFIX + 'gen:robot']));
-      // A generation that was lost (Redis restarted or evicted it) gets a new value, never an old one.
-      if (!main) { await withTimeout(client.set(PREFIX + 'gen:main', fresh(), { NX: true })); main = await withTimeout(client.get(PREFIX + 'gen:main')); }
-      if (!robot) { await withTimeout(client.set(PREFIX + 'gen:robot', fresh(), { NX: true })); robot = await withTimeout(client.get(PREFIX + 'gen:robot')); }
-      return main && robot ? { main, robot } : null;
+      const vals = await withTimeout(client.mGet(GENS.map((g) => PREFIX + 'gen:' + g)));
+      const out = {};
+      for (let i = 0; i < GENS.length; i++) {
+        let v = vals[i];
+        // A generation that was lost (Redis restarted or evicted it) gets a new value, never an old one.
+        if (!v) { await withTimeout(client.set(PREFIX + 'gen:' + GENS[i], fresh(), { NX: true })); v = await withTimeout(client.get(PREFIX + 'gen:' + GENS[i])); }
+        if (!v) return null;
+        out[GENS[i]] = v;
+      }
+      return out;
     } catch { return null; }
   }
 

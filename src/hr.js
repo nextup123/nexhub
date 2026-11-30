@@ -4,6 +4,8 @@
  * HR: attendance, leave, holidays and the company calendar.
  *
  * Attendance (one document per person per day, _id "<userId>:<YYYY-MM-DD>")
+ *   Founders do not track attendance (since 1.14): they count as always present, are left out of the
+ *   boards and month grids, and cannot check in. Their leave works as before (and shows on the calendar).
  *   POST /attendance/check-in        { mode: office|wfh|site, note }   yourself, today
  *   POST /attendance/check-out       { note }
  *   GET  /attendance/today           your day, plus who is in / on leave / not in yet (team for leads, everyone for HR and founders)
@@ -25,7 +27,7 @@
 
 const crypto = require('crypto');
 const express = require('express');
-const { can, isTop, hasLeadPowers } = require('./permissions');
+const { can, isTop, hasLeadPowers, tracksAttendance } = require('./permissions');
 const D = require('./dates');
 
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
@@ -66,7 +68,7 @@ function createHr({ db, config, requireUser, publicUser }) {
     if (owner._id === viewer._id) return isTop(viewer) && can(viewer, 'leave.approve_all');
     if (isTop(owner) && !isTop(viewer)) return false;
     if (can(viewer, 'leave.approve_all')) return true;
-    return can(viewer, 'leave.approve_team') && isTeamMember(viewer, owner) && owner.role === 'employee' && !hasLeadPowers(owner);
+    return can(viewer, 'leave.approve_team') && isTeamMember(viewer, owner) && ((owner.role === 'employee' && !hasLeadPowers(owner)) || owner.role === 'intern');
   }
 
   async function holidayMap(from, to) {
@@ -84,7 +86,9 @@ function createHr({ db, config, requireUser, publicUser }) {
   const dayId = (userId, date) => `${userId}:${date}`;
   const hoursBetween = (a, b) => (a && b ? Math.round(((new Date(b) - new Date(a)) / 3600000) * 100) / 100 : null);
 
+  const ALWAYS_PRESENT = 'Founders do not track attendance: you are always counted as present. Leave still works as usual.';
   router.post('/attendance/check-in', requireUser('attendance.self'), wrap(async (req, res) => {
+    if (!tracksAttendance(req.user)) return res.status(400).json({ error: ALWAYS_PRESENT, exempt: true });
     const date = D.todayIn(tz);
     const existing = await attendance.findOne({ _id: dayId(req.user._id, date) });
     if (existing && existing.checkIn) return res.status(409).json({ error: 'You already checked in today', record: existing });
@@ -100,6 +104,7 @@ function createHr({ db, config, requireUser, publicUser }) {
   }));
 
   router.post('/attendance/check-out', requireUser('attendance.self'), wrap(async (req, res) => {
+    if (!tracksAttendance(req.user)) return res.status(400).json({ error: ALWAYS_PRESENT, exempt: true });
     const date = D.todayIn(tz);
     const rec = await attendance.findOne({ _id: dayId(req.user._id, date) });
     if (!rec || !rec.checkIn) return res.status(409).json({ error: 'Check in first' });
@@ -156,16 +161,18 @@ function createHr({ db, config, requireUser, publicUser }) {
 
   router.get('/attendance/today', requireUser('attendance.self'), wrap(async (req, res) => {
     const today = D.todayIn(tz);
-    const people = await scopeUsers(req.user);
+    const people = (await scopeUsers(req.user)).filter((u) => tracksAttendance(u) || u._id === req.user._id);
     const rows = await grid(people, today, today);
     const mine = rows.find((r) => r.user._id === req.user._id);
-    const record = await attendance.findOne({ _id: dayId(req.user._id, today) });
+    const exempt = !tracksAttendance(req.user);
+    const record = exempt ? null : await attendance.findOne({ _id: dayId(req.user._id, today) });
     const others = rows.filter((r) => r.user._id !== req.user._id).map((r) => ({ user: r.user, ...r.days[today] }));
     const count = (s) => others.filter((o) => o.status === s).length;
     res.json({
       date: today,
       officeStart: config.OFFICE_START,
-      me: { record, ...(mine ? mine.days[today] : {}) },
+      // A founder: always present, unless on leave today.
+      me: exempt ? { record: null, exempt: true, status: mine && mine.days[today].status === 'leave' ? 'leave' : 'present', ...(mine && mine.days[today].status === 'leave' ? { leaveType: mine.days[today].leaveType } : {}) } : { record, ...(mine ? mine.days[today] : {}) },
       board: others,
       counts: { present: count('present') + count('half_day'), leave: count('leave'), notIn: count('not_in'), total: others.length },
     });
@@ -174,7 +181,7 @@ function createHr({ db, config, requireUser, publicUser }) {
   router.get('/attendance/month', requireUser('attendance.self'), wrap(async (req, res) => {
     const month = /^\d{4}-\d{2}$/.test(String(req.query.month)) ? String(req.query.month) : D.todayIn(tz).slice(0, 7);
     const { from, to } = D.monthRange(month);
-    let people = await scopeUsers(req.user);
+    let people = (await scopeUsers(req.user)).filter(tracksAttendance);
     if (req.query.userId) people = people.filter((u) => u._id === String(req.query.userId));
     if (req.query.team) people = people.filter((u) => u.team === String(req.query.team));
     const [rows, hol] = await Promise.all([grid(people, from, to), holidayMap(from, to)]);
@@ -183,6 +190,7 @@ function createHr({ db, config, requireUser, publicUser }) {
       days: D.eachDay(from, to).map((date) => ({ date, weekday: D.weekday(date), workday: workDays.has(D.weekday(date)), holiday: hol.get(date)?.name || null })),
       people: rows || [],
       canEdit: can(req.user, 'attendance.edit'),
+      exempt: !tracksAttendance(req.user),
     });
   }));
 
@@ -191,6 +199,7 @@ function createHr({ db, config, requireUser, publicUser }) {
     if (!D.isDate(date)) return res.status(400).json({ error: 'date must look like 2026-11-18' });
     const u = await users.findOne({ _id: userId, hidden: { $ne: true } });
     if (!u) return res.status(404).json({ error: 'Person not found' });
+    if (!tracksAttendance(u)) return res.status(400).json({ error: `${u.name} is a founder: founders do not track attendance` });
     const b = req.body || {};
     if (b.clear === true) {
       await attendance.deleteOne({ _id: dayId(userId, date) });

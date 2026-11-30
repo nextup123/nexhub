@@ -29,7 +29,7 @@
  *   GET    /assets/:id                            the asset, the path above it, what is inside it, its history
  *   GET    /projects/:id/assets                   every asset of a project (the dashboard draws the tree) + totals
  *   GET    /projects/:id/assets/export.xlsx       bill of materials
- *   GET    /assets/labels.pdf?ids=a,b | projectId=  QR labels to print and stick on
+ *   GET    /assets/labels.pdf?ids=a,b | projectId=  QR labels to print and stick on (the QR holds tag, part, project, client, assembly)
  *   POST   /assets                                register: { kind, name, projectId, parentId, assemblyType, category, quantity,
  *                                                 unit, make, model, serial, location, notes,
  *                                                 fromStock: { itemId, quantity, mode: unit|lot, serials: [] } }
@@ -66,6 +66,10 @@ function checkLetter(seq) {
 const tagOf = (seq) => `NX-${String(seq).padStart(6, '0')}-${checkLetter(seq)}`;
 /** "nx000123k", "NX-000123-K", "000123", "123" → { seq: 123, check: 'K' | '' }; null when it is not a tag. */
 function parseTag(text) {
+  // A label's QR code holds the tag on its first line and project details below (since 1.14):
+  // a scan pasted whole still finds the tag.
+  const inText = String(text || '').toUpperCase().match(/\bNX[\s-]?(\d{1,7})[\s-]?([A-Z])?\b/);
+  if (inText && /[\n:]/.test(String(text))) return { seq: Number(inText[1]), check: inText[2] || '' };
   const t = String(text || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   const m = t.match(/^(?:NX)?(\d{1,7})([A-Z]?)$/);
   if (!m) return null;
@@ -286,8 +290,15 @@ function createAssets({ db, requireUser, open = false }) {
     if (!list.length) return res.status(400).json({ error: 'Nothing to print' });
     list.sort((a, b) => a.seq - b.seq);
     const pids = [...new Set(list.map((a) => a.projectId).filter(Boolean))];
-    const pmap = new Map((await Promise.all(pids.map(projectBrief))).filter(Boolean).map((p) => [p._id, p]));
-    const buf = await labelsPdf(list, pmap);
+    // Project, client and the assemblies each part sits in, printed on the label and put in its QR code.
+    const pmap = new Map((await projects.find({ _id: { $in: pids } }, { projection: { _id: 1, ref: 1, name: 1, customer: 1 } }).toArray()).map((p) => [p._id, p]));
+    const asm = new Map((await assets.find({ kind: 'assembly', projectId: { $in: [...pids, null] } }, { projection: { _id: 1, name: 1, tag: 1, parentId: 1 } }).toArray()).map((x) => [x._id, x]));
+    const pathOf = (a) => {
+      const out = [];
+      for (let cur = asm.get(a.parentId), i = 0; cur && i < 30; cur = asm.get(cur.parentId), i++) out.unshift(cur.name);
+      return out;
+    };
+    const buf = await labelsPdf(list.map((a) => ({ ...a, inside: pathOf(a) })), pmap);
     res.set('Content-Type', 'application/pdf');
     res.set('Content-Disposition', `attachment; filename="nextup-asset-labels-${new Date().toISOString().slice(0, 10)}.pdf"`);
     res.send(buf);
@@ -504,11 +515,29 @@ async function bomExcel(project, list, by) {
   return wb.xlsx.writeBuffer();
 }
 
-/** A4 sheet of 3 × 8 labels: QR code of the tag, the tag, the name, where it is. */
+const clip = (t, n) => { const v = String(t || '').replace(/\s+/g, ' ').trim(); return v.length > n ? `${v.slice(0, n - 1)}…` : v; };
+/** What the QR code holds: the tag first (scanners and the hub read it), then the project details in plain text. */
+function labelText(a, p) {
+  const qty = a.kind === 'lot' ? ` (${a.quantity} ${a.unit})` : a.serial ? ` (S/N ${a.serial})` : '';
+  return [
+    a.tag,
+    clip(`${a.name}${qty}`, 60),
+    p ? clip(`Project: ${p.ref} ${p.name}`, 60) : 'In the store',
+    p && p.customer?.company ? clip(`Client: ${p.customer.company}`, 50) : '',
+    a.inside && a.inside.length ? clip(`In: ${a.inside.join(' > ')}`, 70) : '',
+    'Nextup Robotics',
+  ].filter(Boolean).join('\n');
+}
+
+/**
+ * A4 sheet of 3 × 8 labels (70 × 37 mm). Each label: the QR code (tag, part, project, client, assembly, so a
+ * phone camera shows where the part belongs without the hub), the tag, the part, the project and client, and
+ * the assembly it sits in.
+ */
 async function labelsPdf(list, pmap) {
   const PDFDocument = require('pdfkit');
   const QR = require('qrcode');
-  const qrs = await Promise.all(list.map((a) => QR.toBuffer(a.tag, { margin: 0, scale: 6, errorCorrectionLevel: 'M', color: { dark: '#1f2733', light: '#ffffff' } })));
+  const qrs = await Promise.all(list.map((a) => QR.toBuffer(labelText(a, pmap.get(a.projectId)), { margin: 0, scale: 6, errorCorrectionLevel: 'M', color: { dark: '#1f2733', light: '#ffffff' } })));
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A4', margin: 0, info: { Title: 'Nextup asset labels' } });
     const chunks = [];
@@ -519,23 +548,30 @@ async function labelsPdf(list, pmap) {
     const cols = 3; const rows = 8;
     const W = 70 * mm; const H = 37 * mm;
     const left = (doc.page.width - cols * W) / 2; const top = (doc.page.height - rows * H) / 2;
+    const line = (font, size, color, text, x, y, w, lines = 1) => {
+      doc.font(font).fontSize(size).fillColor(color).text(text, x, y, { width: w, lineBreak: lines > 1, ellipsis: true, height: lines * (size + 1.6) });
+      return lines === 1 ? size + 3 : Math.min(lines, Math.ceil(doc.widthOfString(text) / w)) * (size + 1.6) + 2;
+    };
     list.forEach((a, i) => {
       const n = i % (cols * rows);
       if (i && n === 0) doc.addPage();
       const x = left + (n % cols) * W; const y = top + Math.floor(n / cols) * H;
       doc.rect(x + 2, y + 2, W - 4, H - 4).lineWidth(0.4).dash(2, { space: 2 }).strokeColor('#c9ced8').stroke().undash();
-      const q = H - 16;
-      doc.image(qrs[i], x + 8, y + 8, { width: q, height: q });
-      const tx = x + 14 + q; const tw = W - q - 22;
-      doc.font('Courier-Bold').fontSize(11).fillColor('#1f2733').text(a.tag, tx, y + 10, { width: tw, lineBreak: false });
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor('#2a3240').text(a.name, tx, y + 26, { width: tw, height: 22, ellipsis: true });
+      const q = 25 * mm; // big enough for a phone camera, leaving room for the details
+      doc.image(qrs[i], x + 6, y + (H - q) / 2 - 3, { width: q, height: q });
+      const tx = x + 11 + q; const tw = W - q - 16;
       const p = pmap.get(a.projectId);
-      const meta = [a.kind === 'lot' ? `${a.quantity} ${a.unit}` : a.kind === 'assembly' ? a.assemblyType : a.serial ? `S/N ${a.serial}` : '', p ? p.ref : 'Store', a.itemRef].filter(Boolean).join(' · ');
-      doc.font('Helvetica').fontSize(7).fillColor('#6b7383').text(meta, tx, y + H - 20, { width: tw, lineBreak: false, ellipsis: true });
-      doc.font('Helvetica').fontSize(6).fillColor('#9aa1ad').text('Nextup Robotics', tx, y + H - 12, { width: tw, lineBreak: false });
+      let ty = y + 7;
+      ty += line('Courier-Bold', 9.5, '#1f2733', a.tag, tx, ty, tw);
+      const qty = a.kind === 'lot' ? ` · ${a.quantity} ${a.unit}` : a.serial ? ` · S/N ${a.serial}` : '';
+      ty += line('Helvetica-Bold', 7.3, '#1f2733', `${a.name}${qty}`, tx, ty, tw, 2);
+      ty += line('Helvetica-Bold', 6.6, '#2f5fd0', p ? `${p.ref} · ${p.name}` : 'In the store', tx, ty, tw, 2);
+      if (p && p.customer?.company) ty += line('Helvetica', 6.2, '#4a5262', p.customer.company, tx, ty, tw);
+      if (a.inside && a.inside.length) line('Helvetica', 6.2, '#4a5262', `In: ${a.inside.join(' › ')}`, tx, ty, tw, 2);
+      doc.font('Helvetica').fontSize(5.6).fillColor('#9aa1ad').text(['Nextup Robotics', a.itemRef].filter(Boolean).join(' · '), x + 6, y + H - 11, { width: W - 12, lineBreak: false });
     });
     doc.end();
   });
 }
 
-module.exports = { createAssets, tagOf, parseTag, checkLetter, KINDS, STATUSES, ASSEMBLY_TYPES };
+module.exports = { createAssets, tagOf, parseTag, checkLetter, labelText, KINDS, STATUSES, ASSEMBLY_TYPES };

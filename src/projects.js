@@ -622,6 +622,7 @@ function createProjects({ db, config, requireUser }) {
     await reindexProject(p._id);
     // The project's name and customer are part of every entry's search text.
     if (value.name || value.customer) await reindexEntries(p._id);
+    if (value.name && value.name !== p.name && svc.onProjectChanged) await svc.onProjectChanged(p._id, { name: value.name });
     res.json({ project: projectView(await loadProject(p._id), req.user) });
   }));
 
@@ -630,6 +631,7 @@ function createProjects({ db, config, requireUser }) {
     if (!p) return res.status(404).json({ error: 'Project not found' });
     for (const u of await unitsOf(p._id)) await units.updateOne({ _id: u._id }, { $set: { projectId: null } });
     await entries.deleteMany({ projectId: p._id });
+    if (svc.onProjectChanged) await svc.onProjectChanged(p._id, { deleted: true });
     await projects.deleteOne({ _id: p._id });
     res.json({ ok: true });
   }));

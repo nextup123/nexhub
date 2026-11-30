@@ -190,10 +190,11 @@ are real dates.
 | `_id` | uuid | |
 | `name`, `email` | string | email is unique, lower case, and is the sign-in name |
 | `phone`, `title`, `team` | string | a lead looks after everyone with the same `team` |
-| `role` | `founder` \| `hr` \| `lead` \| `employee` | what each can do is in `src/permissions.js` |
+| `role` | `founder` \| `hr` \| `lead` \| `employee` \| `intern` | what each can do is in `src/permissions.js` (intern since 1.14) |
 | `leadPowers` | `{by, byId, at}` \| null | an employee given lead powers by a founder, HR or the super user (1.13): they get every lead permission. Cleared when taken back or when the role changes |
 | `hidden` | bool | only on the super user (`role: superuser`), made from `SUPERUSER_EMAIL` / `SUPERUSER_PASSWORD`; left out of every list and count |
 | `active` | bool | switched-off accounts cannot sign in and are hidden from lists |
+| `deleted`, `deletedAt`, `deletedBy`, `formerEmail` | | a deleted person (1.14): kept only so their name stays on their history; `email` becomes `deleted-<id>@deleted.invalid` |
 | `passwordHash` | string | `scrypt$<salt>$<hash>`. Never sent out |
 | `mustChangePassword` | bool | true after an account is added or its password reset |
 | `hr` | `{employeeId, joinedOn, emergencyContact}` | sent only to the person, HR and founders |
@@ -394,3 +395,27 @@ temporary password is changed).
 | `PATCH /project-entries/:id` | the author, leads, founders; anyone may set `status`, `rootCause`, `solution` | |
 | `POST /project-entries/:id/updates` | founders, leads, employees | `{text}` |
 | `DELETE /project-entries/:id` | the author, leads, founders | |
+
+### project_events (1.14)
+
+`_id`, `ref` (`EVT-n`), `projectId`, `projectRef`, `projectName`, `type` (`commissioning` \| `problem` \| `repair` \|
+`service` \| `installation` \| `inspection` \| `training` \| `custom`), `typeLabel` (custom types), `title`, `description`,
+`status` (`open` \| `in_progress` \| `waiting` \| `resolved` \| `closed`), `priority` (`low` \| `normal` \| `high` \| `urgent`),
+`dueDate`, `unitId`, `serial`, `ownerId`/`ownerName` (in charge), `reporterId`/`reporterName`, `assignees`
+`[{userId, name, team}]`, `teams` (departments ever tagged), `involvedIds` (owner, reporter, assignees, people tagged:
+"my events"), `logCount`, `photoCount`, `lastActivityAt`, `lastLog {by, text, at, kind}`, `createdAt`, `updatedAt`, `closedAt`.
+
+### event_log (1.14)
+
+Append-only timeline, one document per entry: `eventId`, `projectId`, `at`, `byId`, `by`, `kind` (`created` \| `comment` \|
+`change` \| `assign`), `text`, `photos [{id, name, w, h}]`, `tags {users: [{userId, name, team}], teams: [name]}`.
+
+### event_photos (1.14)
+
+`eventId`, `projectId`, `name`, `type`, `size`, `data` (base64 JPEG/PNG/WebP, ≤ 1.2 MB), `thumb` (base64 preview),
+`w`, `h`, `clientPhotoId` (a repeat upload returns the stored photo), `byId`, `by`, `createdAt`.
+
+### notifications (1.14)
+
+`userId`, `kind` (`event`), `reason` (`tagged` \| `assigned` \| `update` \| `status`), `eventId`, `projectId`, `ref`, `title`,
+`body`, `projectName`, `by`, `createdAt`, `readAt`, `expiresAt` (TTL index: removed 120 days after).

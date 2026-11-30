@@ -2,7 +2,8 @@
 
 // A small in-memory stand-in for the parts of the MongoDB driver the hub uses,
 // so the API can be tested without a MongoDB server. Not a full emulation.
-const get = (doc, p) => p.split('.').reduce((o, k) => (o == null ? undefined : o[k]), doc);
+// A path through an array of objects ('team.userId') gives the list of values, as MongoDB matches it.
+const get = (doc, p) => p.split('.').reduce((o, k) => (o == null ? undefined : Array.isArray(o) && !/^\d+$/.test(k) ? o.map((x) => (x == null ? undefined : x[k])) : o[k]), doc);
 function set(doc, p, v) {
   const keys = p.split('.');
   let o = doc;
@@ -16,6 +17,9 @@ function matches(doc, filter) {
     if (k === '$or') return cond.some((f) => matches(doc, f));
     if (k === '$and') return cond.every((f) => matches(doc, f));
     const v = get(doc, k);
+    // An array field matches a plain value it contains (as MongoDB does).
+    if (Array.isArray(v) && (cond === null || typeof cond !== 'object' || cond instanceof Date)) return v.some((x) => eq(x, cond));
+    if (Array.isArray(v) && cond && '$in' in cond) return v.some((x) => cond.$in.some((y) => eq(x, y)));
     if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
       const ops = Object.keys(cond).filter((op) => op.startsWith('$'));
       if (ops.length && ops.every((op) => ['$gte', '$gt', '$lte', '$lt', '$nin', '$ne'].includes(op))) {
@@ -54,6 +58,12 @@ function applyUpdate(doc, update, inserting) {
   if (inserting) Object.entries(update.$setOnInsert || {}).forEach(([k, v]) => set(doc, k, structuredClone(v)));
   Object.entries(update.$inc || {}).forEach(([k, v]) => set(doc, k, (get(doc, k) || 0) + v));
   Object.entries(update.$push || {}).forEach(([k, v]) => set(doc, k, [...(get(doc, k) || []), structuredClone(v)]));
+  Object.entries(update.$addToSet || {}).forEach(([k, v]) => {
+    const add = v && typeof v === 'object' && '$each' in v ? v.$each : [v];
+    const cur = [...(get(doc, k) || [])];
+    add.forEach((x) => { if (!cur.some((y) => eq(y, x))) cur.push(structuredClone(x)); });
+    set(doc, k, cur);
+  });
 }
 
 class Cursor {
@@ -82,6 +92,19 @@ class Collection {
     if (copy._id === undefined) { this.seq += 1; copy._id = `id${this.seq}`; doc._id = copy._id; }
     this.docs.push(copy);
     return { insertedId: copy._id };
+  }
+  async insertMany(docs) {
+    for (const d of docs) await this.insertOne(d);
+    return { insertedCount: docs.length };
+  }
+  async updateMany(filter, update) {
+    const list = this.docs.filter((x) => matches(x, filter));
+    list.forEach((d) => applyUpdate(d, update, false));
+    return { matchedCount: list.length, modifiedCount: list.length };
+  }
+  async bulkWrite(ops) {
+    for (const op of ops) if (op.updateOne) await this.updateOne(op.updateOne.filter, op.updateOne.update, op.updateOne);
+    return { ok: 1 };
   }
   async updateOne(filter, update, opts = {}) {
     let d = this.docs.find((x) => matches(x, filter));

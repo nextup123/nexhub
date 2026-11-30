@@ -151,8 +151,8 @@ function createImporter({ db, projectsSvc: P, productionSvc: U }) {
 
   const RUN = {
     async people(r, ctx) {
-      const role = pick(r.role, ROLES, { founder: 'Founder', hr: 'HR', lead: 'Lead', employee: 'Employee' });
-      if (!role) return { status: 'error', message: `Role must be Founder, HR, Lead or Employee (got "${str(r.role, 30)}")` };
+      const role = pick(r.role, ROLES, { founder: 'Founder', hr: 'HR', lead: 'Lead', employee: 'Employee', intern: 'Intern' });
+      if (!role) return { status: 'error', message: `Role must be Founder, HR, Lead, Employee or Intern (got "${str(r.role, 30)}")` };
       const joinedOn = parseDate(r.joinedOn); const birthday = parseDate(r.birthday);
       if (joinedOn === null) return { status: 'error', message: 'Joining date is not a date' };
       if (birthday === null) return { status: 'error', message: 'Birthday is not a date' };

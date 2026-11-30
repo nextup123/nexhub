@@ -137,7 +137,7 @@ test('import: super user only; checks first, then saves; a second run changes no
   // People: headers matched loosely; bad rows reported, good rows saved.
   const people = [
     { 'Full name': 'Imran Khan', 'Email address': 'IMRAN@nextup.test', Role: 'employee', Department: 'Production', 'Date of joining': '01/06/2024' },
-    { 'Full name': 'Pooja', 'Email address': 'pooja@nextup.test', Role: 'Intern' },
+    { 'Full name': 'Pooja', 'Email address': 'pooja@nextup.test', Role: 'Contractor' }, // Intern is a role since 1.14
     { 'Full name': 'Ravi again', 'Email address': 'ravi@nextup.test', Role: 'Employee' },
   ];
   const check = await imp('people', people, true);
