@@ -271,6 +271,8 @@ function createAuth({ db, config, cache = null }) {
 
   router.post('/auth/logout', requireUser(), wrap(async (req, res) => {
     await sessions.deleteOne({ _id: req.sessionId });
+    // That phone stops getting push notifications for this person at once (src/push.js).
+    await db.collection('push_devices').deleteMany({ sessionId: req.sessionId }).catch(() => {});
     res.json({ ok: true });
   }));
 

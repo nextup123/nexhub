@@ -18,6 +18,8 @@ const { createInventory, migrateInventory } = require('./inventory');
 const { createAssets } = require('./assets');
 const { createTickets, migrateTickets } = require('./tickets');
 const { can, isTop, ROLES, ROLE_LABELS } = require('./permissions');
+const { createSync } = require('./sync');
+const { createPush } = require('./push');
 
 const toInt = (v, fallback, max) => {
   const n = Number(v);
@@ -34,7 +36,7 @@ const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).cat
 const PUBLIC_BUG_FIELDS = { _id: 0, number: 1, title: 1, status: 1, fixedInVersion: 1, clientReportId: 1, createdAt: 1, updatedAt: 1 };
 
 // Answers that are never cached: time-sensitive, not JSON, or already cheap.
-const NO_CACHE = [/^\/stream$/, /^\/notifications\//, /^\/health$/, /^\/auth\/me$/, /^\/attendance\/today/, /^\/contact-submissions\/export\.csv$/, /^\/inventory\/(export\.(xlsx|pdf)|template\.csv)$/, /^\/assets\/labels\.pdf$/, /^\/projects\/[^/]+\/assets\/export\.xlsx$/, /^\/attachments\//, /^\/(event|ticket)-photos\//];
+const NO_CACHE = [/^\/stream$/, /^\/sync$/, /^\/push\//, /^\/notifications\//, /^\/health$/, /^\/auth\/me$/, /^\/attendance\/today/, /^\/contact-submissions\/export\.csv$/, /^\/inventory\/(export\.(xlsx|pdf)|template\.csv)$/, /^\/assets\/labels\.pdf$/, /^\/projects\/[^/]+\/assets\/export\.xlsx$/, /^\/attachments\//, /^\/(event|ticket)-photos\//];
 // Bug reports, releases and machines: the robots write these often, so they have their own generation.
 const ROBOT_AREA = /^\/(apps|bugs|attachments)(\/|$)/;
 // Tickets (project events before 1.15), their tasks, timelines and photos, and each person's notifications:
@@ -43,7 +45,8 @@ const EVENTS_AREA = /^\/(tickets|project-events|event-photos|ticket-photos|notif
 const areaOf = (path) => (ROBOT_AREA.test(path) ? 'robot' : EVENTS_AREA.test(path) ? 'events' : 'main');
 
 // Changes that do not tell the open dashboards to reload: sign-ins, and the robots' heartbeats.
-const QUIET = [/^\/auth\/(login|logout)$/, /^\/apps\/[^/]+\/machines\/heartbeat$/];
+const VERSION = require('../package.json').version;
+const QUIET = [/^\/auth\/(login|logout)$/, /^\/apps\/[^/]+\/machines\/heartbeat$/, /^\/push\//];
 
 function createApp({ db, config = defaultConfig, cache = createCache(), live = createLive(), notifier = null }) {
   notifier = notifier || createNotifier({ config, live });
@@ -58,13 +61,23 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   const app = express();
   // Behind Render's proxy: read the visitor's address from X-Forwarded-For (rate limits need it).
   app.set('trust proxy', config.TRUST_PROXY);
-  app.use(cors({ exposedHeaders: ['Retry-After', 'RateLimit-Limit', 'RateLimit-Remaining', 'RateLimit-Reset', 'Content-Disposition'], maxAge: 86400 }));
+  app.use(cors({ exposedHeaders: ['Retry-After', 'RateLimit-Limit', 'RateLimit-Remaining', 'RateLimit-Reset', 'Content-Disposition', 'ETag'], maxAge: 86400 }));
   // Not the live stream: it must reach the dashboard as each event is written.
   app.use(compression({ filter: (req, res) => !/\/stream$/.test(req.path) && compression.filter(req, res) }));
   app.use(express.json({ limit: '2mb' }));
+  // The phone app asks "has this page changed?" with X-If-None-Match (the ETag it saved). Browsers add
+  // Cache-Control: no-cache to a request that sets If-None-Match itself, which would always answer in
+  // full, so the app uses its own header and it becomes a normal If-None-Match here: unchanged -> 304.
+  app.use((req, res, next) => {
+    const tag = req.get('x-if-none-match');
+    if (tag && req.method === 'GET') { req.headers['if-none-match'] = tag; delete req.headers['cache-control']; delete req.headers.pragma; }
+    next();
+  });
 
   const api = express.Router();
   const auth = createAuth({ db, config, cache });
+  const sync = createSync({ db });
+  const push = createPush({ db, config, live, auth });
 
   // Any change moves the cache generation on before its answer goes out (see src/cache.js), so the
   // dashboard's next read after a save never gets an older cached answer.
@@ -72,7 +85,8 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
     if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
     const name = areaOf(req.path);
     // Tell the open dashboards something changed (they reload through the API, with their own permissions).
-    if (!QUIET.some((rx) => rx.test(req.path))) res.on('finish', () => { if (res.statusCode < 400) live.emit('change', { area: name }); });
+    // …and count it, so the phone app knows what to check when it opens (src/sync.js).
+    if (!QUIET.some((rx) => rx.test(req.path))) res.on('finish', () => { if (res.statusCode < 400) { sync.bump(name); live.emit('change', { area: name }); } });
     if (!cache.enabled) return next();
     const end = res.end;
     let once = false;
@@ -558,6 +572,32 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
     req.on('close', () => { closed = true; cleanup(); });
   });
 
+  // ── Phone app: what changed since it last looked (src/sync.js) ──
+  // Tiny and never cached: the app asks this first when it opens, and checks pages only if a number moved.
+  api.get('/sync', auth.requireUser(), (req, res) => res.json({ ...sync.snapshot(), server: VERSION, at: new Date().toISOString() }));
+
+  // ── Push notifications to the phone app (src/push.js) ───────
+  api.get('/push/config', auth.requireUser(), (req, res) => res.json(push.clientConfig()));
+  api.post('/push/devices', auth.requireUser(), wrap(async (req, res) => {
+    if (!push.configured) return res.status(409).json({ error: 'Push notifications are not set up on the server yet' });
+    const id = await push.register({ token: req.body?.token, user: req.user, sessionId: req.sessionId, appVersion: req.body?.appVersion, model: req.body?.model });
+    res.json({ ok: true, id });
+  }));
+  api.delete('/push/devices', auth.requireUser(), wrap(async (req, res) => res.json({ ok: true, removed: await push.unregister({ token: req.body?.token, user: req.user }) })));
+  api.get('/push/status', auth.requireUser(), wrap(async (req, res) => {
+    const mine = (await push.phonesOf(req.user._id)).map((d) => ({ id: d._id, model: d.model, appVersion: d.appVersion, since: d.createdAt, lastSeenAt: d.lastSeenAt }));
+    const out = { configured: push.configured, mine };
+    if (isTop(req.user)) Object.assign(out, { problems: push.problems, phones: await push.countPhones(), stats: push.stats });
+    res.json(out);
+  }));
+  api.post('/push/test', auth.requireUser(), wrap(async (req, res) => {
+    if (!push.configured) return res.status(409).json({ error: push.problems[0] || 'Push notifications are not set up on the server yet (FIREBASE_ANDROID_CONFIG and FIREBASE_SERVICE_ACCOUNT on Render)' });
+    const r = await push.test(req.user);
+    if (!r.phones) return res.status(404).json({ error: 'No phone is signed up for notifications on your account yet. Open the app on your phone first.' });
+    if (!r.sent) return res.status(502).json({ error: `Google did not accept the message: ${push.stats.lastError || 'unknown error'}` });
+    res.json({ ok: true, ...r });
+  }));
+
   // ── Telegram alerts (founders and the super user) ───────────
   const topOnly = (req, res, next) => (isTop(req.user) ? next() : res.status(403).json({ error: 'Only a founder can do this' }));
   api.get('/notifications/telegram', auth.requireUser(), topOnly, (req, res) => res.json(notifier.telegramStatus()));
@@ -633,8 +673,10 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   // Run once at start: creates, updates or switches off the hidden super user (see auth.js).
   app.locals.ensureSuperuser = auth.ensureSuperuser;
   // Run once at start, before the super user: brings data from older versions up to date.
-  app.locals.migrate = async (log = console) => { await migrateClients(db, log); await migrateInventory(db, log); await migrateTickets(db, log); if (cache.enabled) await cache.bumpAll(); };
+  app.locals.migrate = async (log = console) => { await sync.load(); await migrateClients(db, log); await migrateInventory(db, log); await migrateTickets(db, log); if (cache.enabled) await cache.bumpAll(); };
   app.locals.cache = cache;
+  app.locals.sync = sync;
+  app.locals.push = push;
   app.locals.live = live;
   app.locals.tickets = ticketsApi;
   app.locals.projectEvents = ticketsApi; // the 1.14 name

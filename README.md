@@ -620,3 +620,43 @@ so Android app 1.3.0 keeps working until phones update. `/home` adds `tickets: {
 gets a fixer and helpers, `assignHistory` keeps every hand-over, and a new bug becomes triaged. The fixer and
 helpers get a notification, may set in progress / needs info / fixed, and are told about comments.
 `GET /bugs?assignee=me|none`, `GET /bugs/people`.
+
+## Release 1.16: the phone app opens from saved data, and push notifications
+
+### Only what changed (`src/sync.js`)
+
+The Android app (1.5.0+) keeps the pages it loaded on the phone and opens straight from them. It then
+asks `GET /api/v1/sync`, which answers three change counters (`main`, `robot`, `events`, the same areas
+as the Redis cache) and an `epoch`. Every change made through the API adds one to its area; reading,
+signing in and out, robot heartbeats and push sign-ups do not. Same numbers as last time: the app
+downloads nothing. A number moved: the app checks the pages of that area again, sending the ETag of
+what it has as `X-If-None-Match`; an unchanged page answers `304` with no data. (Browsers add
+`Cache-Control: no-cache` to a request that sets `If-None-Match` itself, so the app uses its own
+header; the hub turns it into a normal one.) The counters are kept in MongoDB (`sync_state`), so a
+restart or a sleeping Render instance does not make phones load everything again.
+
+### Push notifications (`src/push.js`)
+
+Alerts (tickets for you, new website enquiries, new bug reports, bugs given to you) reach the phone
+through Google's Firebase Cloud Messaging, so they show on the lock screen and in the notification
+panel even with the screen off and the app closed. Who gets what is the same rule as the live stream.
+Telegram and the dashboard pop-ups keep working as before. One-time setup (free):
+
+1. https://console.firebase.google.com → **Create a project** (e.g. *Nextup Hub*; Analytics can be off).
+2. Project home → **Android** icon → package name `com.nextuprobotics.hub` (exactly), SHA-1
+   `EF:13:4A:3F:8C:08:0C:9E:18:D4:91:FA:90:23:26:79:E3:0C:41:50` → **Register app** →
+   **Download google-services.json** (skip the rest of the wizard).
+3. Gear → **Project settings** → **Service accounts** → **Generate new private key** (a .json file).
+4. Render → nextup-hub-api → **Environment**, paste the whole content of each file as the value:
+   - `FIREBASE_ANDROID_CONFIG` = google-services.json
+   - `FIREBASE_SERVICE_ACCOUNT` = the private key file (secret: only here, never in the app or chat)
+
+   (A path to a Render Secret File, e.g. `/etc/secrets/firebase-key.json`, or base64 also works.)
+5. Save. Open the app on the phone: it signs up by itself (allow notifications when asked).
+   **Settings → Alerts → Push notifications → Send a test** checks it end to end.
+
+Routes: `GET /push/config` (public Firebase settings for the app), `POST /push/devices {token,
+appVersion, model}` and `DELETE /push/devices {token}` (the app), `GET /push/status` (your phones;
+founders also see problems and counts), `POST /push/test` (to your own phones). Signing out on a
+phone removes it. A phone Google says is gone is removed on the next send. If the setup is wrong,
+`/push/status` and the log (`[push] …`) say what is wrong.

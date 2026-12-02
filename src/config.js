@@ -22,6 +22,10 @@ module.exports = {
   // Optional phone alerts for new website enquiries and bug reports (see README → Alerts).
   TELEGRAM_BOT_TOKEN: (process.env.TELEGRAM_BOT_TOKEN || '').trim(),
   TELEGRAM_CHAT_ID: (process.env.TELEGRAM_CHAT_ID || '').trim(),
+  // Optional push notifications to the Android app (see README → Push notifications): the whole
+  // google-services.json and the whole service-account key file from the Firebase console.
+  FIREBASE_ANDROID_CONFIG: (process.env.FIREBASE_ANDROID_CONFIG || '').trim(),
+  FIREBASE_SERVICE_ACCOUNT: (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim(),
   // Render's free plan sleeps after 15 minutes without visitors. true: the hub opens its own public
   // address every 10 minutes so it never does. Render sets RENDER_EXTERNAL_URL; elsewhere give the URL.
   KEEP_AWAKE_URL: (() => {
