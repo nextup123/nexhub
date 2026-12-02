@@ -77,6 +77,12 @@ const PERMISSIONS = {
   'assets.view': ['founder', 'lead', 'employee', 'intern'],
   'assets.manage': ['founder', 'lead', 'employee'],   // register, take parts from stock, move, return, print labels
   'assets.delete': ['founder'],                       // remove a tag made by mistake
+  // tickets (since 1.15; "project events" before): anything that needs people to act, about a project, a robot,
+  // equipment, an asset, a stock item, a client, or nothing in particular. Everyone raises and reads them.
+  'tickets.view': ALL,                                // read every ticket, post updates and photos, tag people
+  'tickets.create': ALL,                              // raise a ticket
+  'tickets.assign': ['founder', 'lead'],              // pick the person in charge and the team, on any ticket (HR too, see below)
+  'tickets.delete': ['founder'],
   // website enquiries (customer contact details)
   'enquiries.view': ['founder', 'lead'],
   'enquiries.edit': ['founder', 'lead'],
@@ -84,7 +90,7 @@ const PERMISSIONS = {
   // bug reports and releases of the two apps
   'bugs.view': ['founder', 'lead', 'employee', 'intern'],
   'bugs.comment': ['founder', 'lead', 'employee', 'intern'],
-  'bugs.triage': ['founder', 'lead'],
+  'bugs.triage': ['founder', 'lead'],              // change anything, and give a bug to someone to fix (HR too)
   'releases.publish': ['founder', 'lead'],
   'apps.manage': ['founder'],
 };

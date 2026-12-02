@@ -396,7 +396,21 @@ temporary password is changed).
 | `POST /project-entries/:id/updates` | founders, leads, employees | `{text}` |
 | `DELETE /project-entries/:id` | the author, leads, founders | |
 
-### project_events (1.14)
+### tickets (1.15)
+
+Like `project_events` below, plus: `ref` (`TKT-n`), `oldRef` (`EVT-n` for migrated ones), `subject {kind, id, ref, label,
+projectId}` (`kind`: `project` \| `robot` \| `equipment` \| `asset` \| `item` \| `client` \| `general`), `linkIds` (every id the
+ticket is about, for "tickets on this robot / asset"), `searchText`, `taskCount`, `tasksDone`, `assignedById`/`assignedAt`.
+`projectId` is null when the ticket is not about a project. `status` adds `on_hold` and `waiting_approval` (no `waiting`).
+Types add `production`, `quality` and `request`.
+
+### ticket_tasks (1.15)
+
+`ticketId`, `text`, `status` (`pending` \| `in_progress` \| `on_hold` \| `waiting_approval` \| `done` \| `not_done`),
+`assigneeId`/`assigneeName` (none = anyone on the team), `dueDate`, `order`, `note`, `history [{at, byId, by, status, note}]`,
+`createdById`, `createdAt`, `updatedAt`, `doneAt`.
+
+### project_events (1.14, kept read-only after the 1.15 migration)
 
 `_id`, `ref` (`EVT-n`), `projectId`, `projectRef`, `projectName`, `type` (`commissioning` \| `problem` \| `repair` \|
 `service` \| `installation` \| `inspection` \| `training` \| `custom`), `typeLabel` (custom types), `title`, `description`,
@@ -407,7 +421,7 @@ temporary password is changed).
 
 ### event_log (1.14)
 
-Append-only timeline, one document per entry: `eventId`, `projectId`, `at`, `byId`, `by`, `kind` (`created` \| `comment` \|
+Append-only timeline, one document per entry: `eventId` (the ticket's id), `projectId`, `at`, `byId`, `by`, `kind` (`created` \| `comment` \|
 `change` \| `assign`), `text`, `photos [{id, name, w, h}]`, `tags {users: [{userId, name, team}], teams: [name]}`.
 
 ### event_photos (1.14)

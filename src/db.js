@@ -23,9 +23,11 @@ const M = require('./models');
  *   project_entries      a project's record: problems and solutions, site visits, notes
  *   inventory_items      stock lines: what the store holds, by group (src/inventory.js)
  *   assets               every tagged thing (NX-000123-K) and where it is: project › assembly › part (src/assets.js)
- *   project_events       work items inside a project: commissioning, problem, repair, service… (EVT-n, src/projectEvents.js)
- *   event_log            their timelines, append-only: one small document per update
- *   event_photos         photos on events (made small in the browser; base64 with a preview)
+ *   tickets              anything that needs people to act: about a project, robot, equipment, asset… (TKT-n, src/tickets.js)
+ *   ticket_tasks         the task list of each ticket, one document per task, each with its own status history
+ *   project_events       1.14 "project events", kept untouched as a backup; copied into tickets on start
+ *   event_log            ticket timelines, append-only: one small document per update (eventId = the ticket)
+ *   event_photos         photos on tickets (made small in the browser; base64 with a preview)
  *   notifications        each person's inbox (tagged, assigned, updates); removed after 120 days
  */
 
@@ -142,6 +144,12 @@ const VALIDATORS = {
     required: ['_id', 'ref', 'projectId', 'type', 'title', 'status'],
     properties: { type: { enum: ['commissioning', 'problem', 'repair', 'service', 'installation', 'inspection', 'training', 'custom'] }, status: { enum: ['open', 'in_progress', 'waiting', 'resolved', 'closed'] }, priority: { enum: ['low', 'normal', 'high', 'urgent'] }, assignees: { bsonType: 'array' } },
   },
+  tickets: {
+    bsonType: 'object',
+    required: ['_id', 'ref', 'type', 'title', 'status'],
+    properties: { status: { enum: ['open', 'in_progress', 'on_hold', 'waiting_approval', 'resolved', 'closed'] }, priority: { enum: ['low', 'normal', 'high', 'urgent'] }, assignees: { bsonType: 'array' } },
+  },
+  ticket_tasks: { bsonType: 'object', required: ['_id', 'ticketId', 'text', 'status'], properties: { status: { enum: ['pending', 'in_progress', 'on_hold', 'waiting_approval', 'done', 'not_done'] } } },
   event_log: { bsonType: 'object', required: ['_id', 'eventId', 'at', 'kind'], properties: { at: { bsonType: 'date' } } },
   event_photos: { bsonType: 'object', required: ['_id', 'eventId', 'type', 'data'], properties: { type: { enum: ['image/jpeg', 'image/png', 'image/webp'] } } },
   notifications: { bsonType: 'object', required: ['_id', 'userId', 'createdAt'], properties: { createdAt: { bsonType: 'date' } } },
@@ -196,9 +204,11 @@ const INDEXES = {
   inventory_items: [[{ ref: 1 }, { unique: true }], [{ category: 1, nameKey: 1 }, {}], [{ updatedAt: -1 }, {}]],
   assets: [[{ tag: 1 }, { unique: true }], [{ seq: 1 }, { unique: true }], [{ projectId: 1, status: 1 }, {}], [{ parentId: 1 }, {}], [{ itemId: 1 }, {}]],
   project_events: [[{ ref: 1 }, { unique: true }], [{ projectId: 1, lastActivityAt: -1 }, {}], [{ involvedIds: 1, status: 1, lastActivityAt: -1 }, {}], [{ status: 1, lastActivityAt: -1 }, {}]],
+  tickets: [[{ ref: 1 }, { unique: true }], [{ projectId: 1, lastActivityAt: -1 }, {}], [{ linkIds: 1, lastActivityAt: -1 }, {}], [{ involvedIds: 1, status: 1, lastActivityAt: -1 }, {}], [{ status: 1, lastActivityAt: -1 }, {}], [{ ownerId: 1, status: 1 }, {}]],
+  ticket_tasks: [[{ ticketId: 1, order: 1 }, {}], [{ assigneeId: 1, status: 1 }, {}]],
   event_log: [[{ eventId: 1, at: -1 }, {}], [{ projectId: 1 }, {}]],
   event_photos: [[{ eventId: 1 }, {}], [{ eventId: 1, clientPhotoId: 1 }, {}], [{ projectId: 1 }, {}]],
-  notifications: [[{ userId: 1, createdAt: -1 }, {}], [{ userId: 1, readAt: 1 }, {}], [{ eventId: 1 }, {}], [{ expiresAt: 1 }, { expireAfterSeconds: 0 }]],
+  notifications: [[{ userId: 1, createdAt: -1 }, {}], [{ userId: 1, readAt: 1 }, {}], [{ eventId: 1 }, {}], [{ bugNumber: 1 }, {}], [{ expiresAt: 1 }, { expireAfterSeconds: 0 }]],
   project_entries: [[{ projectId: 1, createdAt: -1 }, {}], [{ kind: 1, status: 1 }, {}], [{ kind: 1, date: 1 }, {}]],
 };
 

@@ -16,7 +16,7 @@ const { createProjects, migrateClients } = require('./projects');
 const { createImporter, importRoutes } = require('./importer');
 const { createInventory, migrateInventory } = require('./inventory');
 const { createAssets } = require('./assets');
-const { createProjectEvents } = require('./projectEvents');
+const { createTickets, migrateTickets } = require('./tickets');
 const { can, isTop, ROLES, ROLE_LABELS } = require('./permissions');
 
 const toInt = (v, fallback, max) => {
@@ -34,12 +34,12 @@ const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).cat
 const PUBLIC_BUG_FIELDS = { _id: 0, number: 1, title: 1, status: 1, fixedInVersion: 1, clientReportId: 1, createdAt: 1, updatedAt: 1 };
 
 // Answers that are never cached: time-sensitive, not JSON, or already cheap.
-const NO_CACHE = [/^\/stream$/, /^\/notifications\//, /^\/health$/, /^\/auth\/me$/, /^\/attendance\/today/, /^\/contact-submissions\/export\.csv$/, /^\/inventory\/(export\.(xlsx|pdf)|template\.csv)$/, /^\/assets\/labels\.pdf$/, /^\/projects\/[^/]+\/assets\/export\.xlsx$/, /^\/attachments\//, /^\/event-photos\//];
+const NO_CACHE = [/^\/stream$/, /^\/notifications\//, /^\/health$/, /^\/auth\/me$/, /^\/attendance\/today/, /^\/contact-submissions\/export\.csv$/, /^\/inventory\/(export\.(xlsx|pdf)|template\.csv)$/, /^\/assets\/labels\.pdf$/, /^\/projects\/[^/]+\/assets\/export\.xlsx$/, /^\/attachments\//, /^\/(event|ticket)-photos\//];
 // Bug reports, releases and machines: the robots write these often, so they have their own generation.
 const ROBOT_AREA = /^\/(apps|bugs|attachments)(\/|$)/;
-// Project events, their timelines and photos, and each person's notifications: busy, so they have
-// their own generation too, and their writes do not empty the cache of everything else.
-const EVENTS_AREA = /^\/(project-events|event-photos|notifications\/inbox)(\/|$)|^\/projects\/[^/]+\/events(\/|$)/;
+// Tickets (project events before 1.15), their tasks, timelines and photos, and each person's notifications:
+// busy, so they have their own generation too, and their writes do not empty the cache of everything else.
+const EVENTS_AREA = /^\/(tickets|project-events|event-photos|ticket-photos|notifications\/inbox)(\/|$)|^\/projects\/[^/]+\/(events|tickets)(\/|$)|^\/units\/[^/]+\/tickets(\/|$)/;
 const areaOf = (path) => (ROBOT_AREA.test(path) ? 'robot' : EVENTS_AREA.test(path) ? 'events' : 'main');
 
 // Changes that do not tell the open dashboards to reload: sign-ins, and the robots' heartbeats.
@@ -275,34 +275,105 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
     res.json({ bugs: list, total, page, limit });
   }));
 
+  // Who may do what on one bug (since 1.15): triage (founders, HR, leads, lead powers, super user) assign it
+  // and change anything; whoever it is given to moves it along (working on it, fixed, need info).
+  const bugCan = (u, bug) => ({
+    triage: !u || can(u, 'bugs.triage'),
+    assign: !!u && can(u, 'bugs.triage'),
+    status: !u || can(u, 'bugs.triage') || (!!bug.assigneeId && bug.assigneeId === u._id) || (bug.helperIds || []).includes(u._id),
+  });
+  const FIXER_STATUSES = ['in_progress', 'need_info', 'fixed'];
+  const bugView = (bug, u) => {
+    const out = { ...bug, can: bugCan(u, bug) };
+    if (u && !can(u, 'bugs.triage')) out.reporter = { name: bug.reporter?.name, company: bug.reporter?.company };
+    return out;
+  };
+
+  api.get('/bugs/people', auth.requireUser('bugs.view'), wrap(async (req, res) => {
+    const list = await db.collection('users').find({ active: { $ne: false }, hidden: { $ne: true }, deleted: { $ne: true } }).toArray();
+    res.json({ people: list.filter((u) => can(u, 'bugs.view')).sort((a, b) => a.name.localeCompare(b.name)).map((u) => ({ _id: u._id, name: u.name, team: u.team || '', role: u.role, title: u.title || '' })) });
+  }));
+
   api.get('/bugs/:number', guard('bugs.view'), wrap(async (req, res) => {
     const bug = await bugs.findOne({ number: req.params.number.toUpperCase() });
     if (!bug) return res.status(404).json({ error: 'Bug not found' });
-    if (req.user && !can(req.user, 'bugs.triage')) bug.reporter = { name: bug.reporter?.name, company: bug.reporter?.company };
-    res.json({ bug });
+    res.json({ bug: bugView(bug, req.user) });
   }));
 
-  api.patch('/bugs/:number', guard('bugs.triage'), wrap(async (req, res) => {
+  api.patch('/bugs/:number', guard('bugs.view'), wrap(async (req, res) => {
     const { value, error } = M.normaliseBugPatch(req.body || {});
     if (error) return res.status(400).json({ error });
     const number = req.params.number.toUpperCase();
     const bug = await bugs.findOne({ number });
     if (!bug) return res.status(404).json({ error: 'Bug not found' });
+    const rights = bugCan(req.user, bug);
+    if (!rights.triage) {
+      const onlyStatus = Object.keys(value).every((k) => k === 'status');
+      if (!rights.status || !onlyStatus) return res.status(403).json({ error: rights.status ? 'You can move the bug along (working on it, need info, fixed). HR, a lead or a founder changes the rest.' : 'Your role does not allow this' });
+      if (value.status && !FIXER_STATUSES.includes(value.status)) return res.status(403).json({ error: 'You can mark it in progress, need info or fixed. A lead closes it or marks it released.' });
+    }
     const now = new Date();
+    const note = String(req.body.note || '').slice(0, 500);
+    if (value.assignee !== undefined && value.assignee !== bug.assignee) value.assigneeId = null; // typed by hand: not a hub account
     const update = { $set: { ...value, updatedAt: now } };
     if (value.status && value.status !== bug.status) {
-      update.$push = { statusHistory: { status: value.status, by: who(req), at: now, note: String(req.body.note || '').slice(0, 500) } };
+      update.$push = { statusHistory: { status: value.status, by: who(req), byId: req.user?._id || null, at: now, note } };
     }
     await bugs.updateOne({ _id: bug._id }, update);
-    res.json({ bug: await bugs.findOne({ _id: bug._id }) });
+    const fresh = await bugs.findOne({ _id: bug._id });
+    if (req.user && value.status && value.status !== bug.status) {
+      // The people on it, and whoever assigned it, hear about the change.
+      const to = [bug.assigneeId, bug.assignedById, ...(bug.helperIds || [])].filter((x) => x && x !== req.user._id);
+      await ticketsApi.notifyUsers(to, { kind: 'bug', reason: 'status', bugNumber: number, ref: number, title: `${number} · ${bug.title}`.slice(0, 200), body: `${req.user.name} marked it ${value.status.replace(/_/g, ' ')}${note ? `: “${note.slice(0, 120)}”` : ''}`, projectName: 'Bug report', by: req.user.name });
+    }
+    res.json({ bug: bugView(fresh, req.user) });
+  }));
+
+  // Give a bug to someone to fix (and optionally helpers). Every assignment is kept in assignHistory.
+  api.post('/bugs/:number/assign', auth.requireUser('bugs.triage'), wrap(async (req, res) => {
+    const number = req.params.number.toUpperCase();
+    const bug = await bugs.findOne({ number });
+    if (!bug) return res.status(404).json({ error: 'Bug not found' });
+    const b = req.body || {};
+    const userList = await db.collection('users').find({ active: { $ne: false }, deleted: { $ne: true } }).toArray();
+    const byId = new Map(userList.filter((u) => can(u, 'bugs.view')).map((u) => [u._id, u]));
+    const toId = String(b.assigneeId || '').slice(0, 60);
+    const to = toId ? byId.get(toId) : null;
+    if (toId && !to) return res.status(400).json({ error: 'Pick someone who can open bug reports' });
+    const helpers = [...new Set((Array.isArray(b.helperIds) ? b.helperIds : []).map((x) => String(x).slice(0, 60)))].map((x) => byId.get(x)).filter((u) => u && u._id !== toId).slice(0, 10);
+    const note = String(b.note || '').trim().slice(0, 500);
+    const now = new Date();
+    const entry = { at: now, by: req.user.name, byId: req.user._id, toId: to ? to._id : null, to: to ? to.name : '', helpers: helpers.map((u) => u.name), note };
+    const set = {
+      assigneeId: to ? to._id : null, assignee: to ? to.name : null, helperIds: helpers.map((u) => u._id), helpers: helpers.map((u) => u.name),
+      assignedById: req.user._id, assignedBy: req.user.name, assignedAt: now, updatedAt: now,
+    };
+    const update = { $set: set, $push: { assignHistory: entry } };
+    if (to && bug.status === 'new') {
+      set.status = 'triaged';
+      update.$push.statusHistory = { status: 'triaged', by: req.user.name, byId: req.user._id, at: now, note: `Assigned to ${to.name}` };
+    }
+    await bugs.updateOne({ _id: bug._id }, update);
+    const base = { kind: 'bug', reason: 'assigned', bugNumber: number, ref: number, title: `${number} · ${bug.title}`.slice(0, 200), projectName: 'Bug report', by: req.user.name };
+    const said = note ? `: “${note.slice(0, 120)}”` : '';
+    if (to && to._id !== req.user._id && to._id !== bug.assigneeId) await ticketsApi.notifyUsers([to._id], { ...base, body: `${req.user.name} gave this bug to you to fix${said}` });
+    const newHelpers = helpers.filter((u) => u._id !== req.user._id && !(bug.helperIds || []).includes(u._id)).map((u) => u._id);
+    await ticketsApi.notifyUsers(newHelpers, { ...base, body: `${req.user.name} asked you to help${to ? ` ${to.name}` : ''} fix this bug${said}` });
+    res.json({ bug: bugView(await bugs.findOne({ _id: bug._id }), req.user) });
   }));
 
   api.post('/bugs/:number/comments', guard('bugs.comment'), wrap(async (req, res) => {
     const text = String(req.body?.text || '').trim().slice(0, 4000);
     if (!text) return res.status(400).json({ error: 'text is required' });
     const comment = { author: String(req.body.author || who(req)).slice(0, 80), text, internal: req.body.internal !== false, at: new Date() };
-    const r = await bugs.updateOne({ number: req.params.number.toUpperCase() }, { $push: { comments: comment }, $set: { updatedAt: comment.at } });
+    const number = req.params.number.toUpperCase();
+    const r = await bugs.updateOne({ number }, { $push: { comments: comment }, $set: { updatedAt: comment.at } });
     if (!r.matchedCount) return res.status(404).json({ error: 'Bug not found' });
+    if (req.user) {
+      const bug = await bugs.findOne({ number }, { projection: { title: 1, assigneeId: 1, assignedById: 1, helperIds: 1 } });
+      const to = [bug.assigneeId, bug.assignedById, ...(bug.helperIds || [])].filter((x) => x && x !== req.user._id);
+      await ticketsApi.notifyUsers(to, { kind: 'bug', reason: 'update', bugNumber: number, ref: number, title: `${number} · ${bug.title}`.slice(0, 200), body: `${req.user.name} commented: “${text.slice(0, 120)}”`, projectName: 'Bug report', by: req.user.name });
+    }
     res.status(201).json({ comment });
   }));
 
@@ -443,9 +514,9 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   const projectsApi = createProjects({ db, config, requireUser: auth.requireUser });
   api.use(projectsApi.router);
   productionHooks.logToProject = projectsApi.svc.logToProject;
-  const projectEvents = createProjectEvents({ db, config, requireUser: auth.requireUser, live });
-  api.use(projectEvents.router);
-  projectsApi.svc.onProjectChanged = projectEvents.projectChanged;
+  const ticketsApi = createTickets({ db, requireUser: auth.requireUser, live });
+  api.use(ticketsApi.router);
+  projectsApi.svc.onProjectChanged = ticketsApi.projectChanged;
   const importer = createImporter({ db, projectsSvc: projectsApi.svc, productionSvc: production.svc });
   api.use(importRoutes({ requireUser: auth.requireUser, importer }));
   // Assets first: its /inventory/projects must not be read as an inventory item id.
@@ -471,8 +542,8 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
       try {
         const u = await auth.userForSession(sid);
         if (!u) return close();
-        // Notifications for named people (project events) go to those people only.
-        if (n.userIds ? n.userIds.includes(u._id) && can(u, 'projects.view') : can(u, n.perm)) send('notify', { kind: n.kind, id: n.id, ref: n.ref, projectId: n.projectId, title: n.title, body: n.lines.filter(Boolean).join('\n') });
+        // Notifications for named people (tickets, bugs given to someone) go to those people only.
+        if (n.userIds ? n.userIds.includes(u._id) && (!n.perm || can(u, n.perm)) : can(u, n.perm)) send('notify', { kind: n.kind, id: n.id, ref: n.ref, projectId: n.projectId, title: n.title, body: n.lines.filter(Boolean).join('\n') });
       } catch { /* the next ping tries again */ }
     };
     let beats = 0;
@@ -516,7 +587,9 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
         out.bugs[a._id] = { name: a.name, open: await bugs.countDocuments({ appId: a._id, status: { $in: M.OPEN_BUG_STATUSES } }), critical: await bugs.countDocuments({ appId: a._id, status: { $in: M.OPEN_BUG_STATUSES }, severity: { $in: ['critical', 'high'] } }) };
       }
     }
-    if (can(u, 'projects.view')) { out.projects = await projectsApi.homeCounts(u); out.events = await projectEvents.homeCounts(u); }
+    if (can(u, 'projects.view')) out.projects = await projectsApi.homeCounts(u);
+    if (can(u, 'tickets.view')) { out.tickets = await ticketsApi.homeCounts(u); out.events = out.tickets; }
+    if (out.bugs) out.bugsMine = await bugs.countDocuments({ assigneeId: u._id, status: { $in: M.OPEN_BUG_STATUSES } });
     const people = await hr.scopeUsers(u);
     const pending = await db.collection('leave_requests').find({ status: 'pending', userId: { $in: people.map((p) => p._id) } }).toArray();
     const byId = new Map(people.map((p) => [p._id, p]));
@@ -527,8 +600,10 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   // Bug reports of every app in one list, for the dashboard.
   api.get('/bugs', guard('bugs.view'), wrap(async (req, res) => {
     const filter = {};
-    const { status, severity, appId, q } = req.query;
+    const { status, severity, appId, q, assignee } = req.query;
     if (appId) filter.appId = String(appId);
+    if (assignee === 'me' && req.user) filter.assigneeId = req.user._id;
+    else if (assignee === 'none') filter.assigneeId = null;
     if (status === 'open') filter.status = { $in: M.OPEN_BUG_STATUSES };
     else if (status) filter.status = { $in: String(status).split(',') };
     if (severity) filter.severity = { $in: String(severity).split(',') };
@@ -558,10 +633,11 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   // Run once at start: creates, updates or switches off the hidden super user (see auth.js).
   app.locals.ensureSuperuser = auth.ensureSuperuser;
   // Run once at start, before the super user: brings data from older versions up to date.
-  app.locals.migrate = async (log = console) => { await migrateClients(db, log); await migrateInventory(db, log); if (cache.enabled) await cache.bumpAll(); };
+  app.locals.migrate = async (log = console) => { await migrateClients(db, log); await migrateInventory(db, log); await migrateTickets(db, log); if (cache.enabled) await cache.bumpAll(); };
   app.locals.cache = cache;
   app.locals.live = live;
-  app.locals.projectEvents = projectEvents;
+  app.locals.tickets = ticketsApi;
+  app.locals.projectEvents = ticketsApi; // the 1.14 name
   return app;
 }
 

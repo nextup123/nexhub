@@ -2,7 +2,7 @@
 
 // Runs the hub on an in-memory database, for trying the apps without MongoDB.
 //   PORT=4060 node test/serve-fake.js
-// SEED=1 adds a sample company (15 people incl. an intern, project events, robots in the build, attendance, leave, bugs, enquiries).
+// SEED=1 adds a sample company (15 people incl. an intern, tickets, robots in the build, attendance, leave, bugs, enquiries).
 // Sign in as dhirendra@nextup.demo (founder), meena@ (HR), anil@ (lead) or ravi@ (employee),
 // password nextup-demo. Without SEED the setup screen asks for the setup key: SETUP_KEY, or `dev-key`.
 const config = require('../src/config');
@@ -25,7 +25,7 @@ const { createFakeDb } = require('./fakeDb');
   await app.locals.ensureSuperuser();
   app.listen(config.PORT, '127.0.0.1', async () => {
     if (process.env.SEED) await require('./seedAssets').seedAssets(`http://127.0.0.1:${config.PORT}/api/v1`).catch((e) => console.warn('[HUB] sample assets:', e.message));
-    if (process.env.SEED) await require('./seedEvents').seedEvents(`http://127.0.0.1:${config.PORT}/api/v1`).catch((e) => console.warn('[HUB] sample events:', e.message));
+    if (process.env.SEED) await require('./seedTickets').seedTickets(`http://127.0.0.1:${config.PORT}/api/v1`).catch((e) => console.warn('[HUB] sample tickets:', e.message));
     console.log(`[HUB] in-memory hub on ${config.PORT}, ${process.env.SEED ? 'sample company, password nextup-demo' : `setup key ${cfg.SETUP_KEY === 'dev-key' ? 'dev-key' : '(from SETUP_KEY)'}`}`);
   });
 })();

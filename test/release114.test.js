@@ -34,14 +34,16 @@ test('project events: raise, tag a department with a photo, everyone tagged is n
   assert.ok(meta.types.includes('commissioning') && meta.types.includes('custom'));
   assert.ok(meta.teams.some((t) => t.name === 'Purchase' && t.count === 2));
 
-  // The engineer at the site raises a problem; Anil is in charge.
+  // The engineer at the site raises a problem (1.15: it is a ticket now); Anil (a lead) puts himself in charge.
   const made = await as(site)('POST', `/projects/${project._id}/events`, { type: 'problem', title: 'Damaged proximity sensor on fixture 2', priority: 'high', ownerId: lead.user._id });
   assert.strictEqual(made.status, 201, JSON.stringify(made.body));
-  const ev = made.body.event;
-  assert.match(ev.ref, /^EVT-\d+$/);
-  assert.strictEqual(ev.ownerName, 'Anil');
+  let ev = made.body.event;
+  assert.match(ev.ref, /^TKT-\d+$/);
+  assert.strictEqual(ev.ownerId, null, 'an employee cannot pick who is in charge (1.15)');
   assert.strictEqual(ev.reporterName, 'Ravi');
-  assert.strictEqual(ev.can.assign, true, 'whoever raised it may assign');
+  assert.strictEqual(ev.can.assign, false, 'whoever raised it does not assign (1.15)');
+  ev = (await as(lead)('POST', `/project-events/${ev._id}/assign`, { ownerId: lead.user._id })).body.event;
+  assert.strictEqual(ev.ownerName, 'Anil');
 
   // A photo of the sensor he needs, then an update tagging Sara and the whole Purchase department.
   const photo = await as(site)('POST', `/project-events/${ev._id}/photos`, { name: 'sensor.jpg', type: 'image/jpeg', data: JPEG, thumb: JPEG, width: 1, height: 1, clientPhotoId: 'p1' });
@@ -62,17 +64,18 @@ test('project events: raise, tag a department with a photo, everyone tagged is n
     assert.strictEqual(box.items[0].eventId, ev._id);
   }
   assert.strictEqual((await as(other)('GET', '/notifications/inbox')).body.unread, 0, 'Software is not tagged');
-  // Anil (in charge) heard about the event and the update.
+  // Anil heard about the new ticket (it needed someone in charge) and, now in charge, the update.
   assert.strictEqual((await as(lead)('GET', '/notifications/inbox')).body.unread, 2);
-  assert.strictEqual((await as(site)('GET', '/notifications/inbox')).body.unread, 0, 'never notified about your own writing');
+  const siteBox = (await as(site)('GET', '/notifications/inbox')).body;
+  assert.deepStrictEqual(siteBox.items.map((n) => n.reason), ['status'], 'only told that Anil took it, never about your own writing');
 
   // Tagged people now find it under "mine"; the timeline has both entries, newest first.
   assert.ok((await as(store2)('GET', '/project-events?scope=mine')).body.events.length === 0, 'a department tag notifies, it does not make it theirs');
   assert.strictEqual((await as(store1)('GET', '/project-events?scope=mine')).body.events[0]._id, ev._id);
   const full = (await as(store1)('GET', `/project-events/${ev._id}`)).body;
-  assert.deepStrictEqual(full.log.map((l) => l.kind), ['comment', 'created']);
+  assert.deepStrictEqual(full.log.map((l) => l.kind), ['comment', 'assign', 'created']);
   assert.strictEqual(full.event.photoCount, 1);
-  assert.strictEqual(full.event.logCount, 2);
+  assert.strictEqual(full.event.logCount, 3);
   assert.strictEqual(full.event.can.assign, false, 'a tagged person cannot assign');
 
   // Mark read.
@@ -80,7 +83,7 @@ test('project events: raise, tag a department with a photo, everyone tagged is n
   await as(store1)('POST', '/notifications/inbox/read', { ids: [box.items[0]._id] });
   assert.strictEqual((await as(store1)('GET', '/notifications/inbox')).body.unread, 0);
   const home = (await as(store1)('GET', '/home')).body;
-  assert.deepStrictEqual(home.events, { mine: 1, unread: 0 });
+  assert.deepStrictEqual(home.events, { mine: 1, unread: 0, unassigned: 0 });
 });
 
 test('project events: who may assign, change status and delete', async () => {
@@ -89,9 +92,10 @@ test('project events: who may assign, change status and delete', async () => {
   assert.strictEqual(ev.typeLabel, 'Calibration');
   assert.strictEqual((await as(other)('POST', `/projects/${project._id}/events`, { type: 'custom', title: 'No label' })).status, 400);
 
-  // Reporter (Vik) and owner (Vik, by default) may assign; a lead may; Ravi may not.
+  // 1.15: managers (leads, HR, founders) assign; the reporter (Vik) and Ravi may not.
   assert.strictEqual((await as(site)('POST', `/project-events/${ev._id}/assign`, { add: [store1.user._id] })).status, 403);
-  const a = await as(other)('POST', `/project-events/${ev._id}/assign`, { add: [site.user._id, intern.user._id], ownerId: lead.user._id });
+  assert.strictEqual((await as(other)('POST', `/project-events/${ev._id}/assign`, { add: [store1.user._id] })).status, 403);
+  const a = await as(lead)('POST', `/project-events/${ev._id}/assign`, { add: [site.user._id, intern.user._id], ownerId: lead.user._id });
   assert.strictEqual(a.status, 200, JSON.stringify(a.body));
   assert.deepStrictEqual(a.body.event.assignees.map((x) => x.name), ['Ravi', 'Pooja']);
   assert.strictEqual(a.body.event.ownerName, 'Anil');

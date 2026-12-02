@@ -255,9 +255,12 @@ on a team or given a build stage, and the dashboard cannot change, reset or swit
 | Record a robot's software version | ✓ | ✓ | ✓ | ✓ (robots on a project) |
 | Customer contact at a project's site | ✓ | ✓ | ✓ | the project's team |
 | Log problems, solutions, site visits and notes | ✓ | ✓ | ✓ | ✓ (change or delete their own) |
-| Project events: raise, post updates and photos, tag people and departments | ✓ | ✓ | ✓ | ✓ |
-| Project events: assign people, edit | ✓ | ✓ | ✓ | whoever raised it and the person in charge |
-| Project events: delete | ✓ | ✓ | | |
+| Tickets: raise (about anything), post updates and photos, tag people and departments | ✓ | ✓ | ✓ | ✓ (interns too) |
+| Tickets: choose the person in charge | ✓ | ✓ | ✓ | |
+| Tickets: add the team, build the task list, approve tasks | ✓ | ✓ | ✓ | the person in charge |
+| Tickets: move a task | ✓ | ✓ | ✓ | the team and the task's own person |
+| Tickets: delete | ✓ | ✓ | | |
+| Bug reports: give to someone to fix, with helpers | ✓ | ✓ | ✓ | |
 | Create projects, change team, robots, status | ✓ | ✓ | ✓ | |
 | Delete projects | ✓ | ✓ | | |
 | Robots in the build | ✓ | ✓ | ✓ | ✓ |
@@ -584,3 +587,36 @@ leave. The bulk import accepts `Intern`.
 The label PDF now prints the part, project ref and name, client, and the assembly it sits in. The QR code holds
 the same in plain text (tag on the first line), so any phone camera shows where a part belongs without the hub,
 and scanning into the hub's tag search still finds the tag.
+
+## Release 1.15: tickets everywhere, task lists, bug assignment
+
+### Tickets (`src/tickets.js`, replaces `src/projectEvents.js`)
+- **Events are now Tickets** (`TKT-n`). A ticket can be about a **robot** in production, a **project**, a project's
+  **equipment**, a **tagged asset**, a **store item**, a **client**, or nothing in particular (`subject.kind = general`).
+  Anyone can raise one from the Tickets page, a robot on Production, a project, or an asset.
+- **Who is in charge.** When an employee or intern raises a ticket nobody is in charge yet (unless they tick
+  "I will handle it myself"). Founders, HR, and the leads of the raiser's team get a notification and see it under
+  **Tickets › Needs someone**. Only founders, HR, leads (and lead powers, and the super user) choose the person in
+  charge (`tickets.assign`); that person and the managers add the team under them.
+- **Task lists.** `ticket_tasks`, one document per task with its own history. Statuses: pending, in progress,
+  on hold, waiting approval, done, not done. Hold, not done and waiting approval take a note. A task waiting for
+  approval is approved (done or not done) only by the person in charge or a manager.
+- **Photos** on any update, as before.
+
+Routes: `GET /tickets/meta`, `GET /tickets/subjects?q=&kind=`, `GET|POST /tickets` (`scope=mine|reported|unassigned|all`,
+`status=open|closed`, `kind`, `q`, `link`, `counts=1`), `GET|POST /projects/:id/tickets`, `GET /units/:id/tickets`,
+`GET|PATCH|DELETE /tickets/:id` (id or `TKT-n`; old `EVT-n` refs still open), `GET|POST /tickets/:id/log`,
+`POST /tickets/:id/assign {ownerId, add, remove, note}`, `POST /tickets/:id/tasks {text | texts[], assigneeId, dueDate}`,
+`PATCH|DELETE /tickets/:id/tasks/:taskId {status, note, assigneeId, text}`, `POST /tickets/:id/photos`,
+`GET /ticket-photos/:id`. The 1.14 paths (`/project-events…`, `/projects/:id/events`, `/event-photos/:id`) still answer,
+so Android app 1.3.0 keeps working until phones update. `/home` adds `tickets: {mine, unread, unassigned}` and `bugsMine`.
+
+**Your data moves over on start.** `migrate` copies every `project_events` document into `tickets` with the same id
+(timeline, photos and notifications keep pointing at it), gives it a `TKT-n` ref (the old `EVT-n` is kept as
+`oldRef`), and turns the old "waiting" status into "on hold". It runs once and never touches `project_events`.
+
+### Bug reports: give a bug to someone
+`POST /bugs/:number/assign {assigneeId, helperIds, note}` (`bugs.triage`: founders, HR, leads, super user). The bug
+gets a fixer and helpers, `assignHistory` keeps every hand-over, and a new bug becomes triaged. The fixer and
+helpers get a notification, may set in progress / needs info / fixed, and are told about comments.
+`GET /bugs?assignee=me|none`, `GET /bugs/people`.
