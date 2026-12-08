@@ -12,10 +12,12 @@
  *   GET  /attendance/month?month=2026-11&userId=   day-by-day grid with totals (scope by role)
  *   PUT  /attendance/:userId/:date   correct a day (HR, founder)
  *
- * Leave
+ * Leave (since 1.17 the types, how many days they give and carry forward are HR's policy: src/hrPolicy.js)
  *   GET  /leave?scope=mine|approvals|all&status=&year=
- *   GET  /leave/balance?userId=&year=
- *   POST /leave                      { type, from, to, halfDay, reason }
+ *   GET  /leave/balance?userId=&year=   per type: allowed so far, used, waiting, left (+ comp off credits)
+ *   POST /leave                      { type, from, to, halfDay, halfOf: first|second, reason }
+ *   GET  /leave/comp-offs?userId=    POST /leave/comp-offs (HR)    DELETE /leave/comp-offs/:id (HR)
+ *   Checking in on a Sunday (weekly off) or a company holiday earns a comp off automatically.
  *   POST /leave/:id/decision         { decision: approve|reject, comment }  (team lead, HR, founder; not your own)
  *   POST /leave/:id/cancel           your own, while pending or not yet started
  *
@@ -33,24 +35,29 @@ const D = require('./dates');
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const str = (v, max) => (v === undefined || v === null ? '' : String(v).trim().slice(0, max));
 
-const LEAVE_TYPES = ['casual', 'sick', 'earned', 'unpaid'];
-const LEAVE_LABELS = { casual: 'Casual leave', sick: 'Sick leave', earned: 'Earned leave', unpaid: 'Unpaid leave' };
+// The built-in leave types. Since 1.17 HR decides which are on, how many days they give and how they
+// carry forward (src/hrPolicy.js), and may add more.
+const LEAVE_TYPES = ['casual', 'sick', 'comp_off', 'earned', 'unpaid'];
+const LEAVE_LABELS = { casual: 'Casual leave', sick: 'Medical leave', comp_off: 'Comp off', earned: 'Earned leave', unpaid: 'Unpaid leave' };
 const LEAVE_STATUSES = ['pending', 'approved', 'rejected', 'cancelled'];
 const ATTENDANCE_STATUSES = ['present', 'half_day', 'absent', 'leave', 'holiday'];
 const MODES = ['office', 'wfh', 'site'];
 const EVENT_KINDS = ['meeting', 'demo', 'dispatch', 'training', 'visit', 'other'];
 const HOLIDAY_KINDS = ['national', 'festival', 'optional'];
 
-function createHr({ db, config, requireUser, publicUser }) {
+function createHr({ db, config, requireUser, publicUser, policy }) {
   const users = db.collection('users');
   const attendance = db.collection('attendance');
   const leaves = db.collection('leave_requests');
   const holidays = db.collection('holidays');
   const events = db.collection('events');
   const units = db.collection('production_units');
+  const compOffs = db.collection('comp_offs');
   const router = express.Router();
   const tz = config.COMPANY_TZ;
-  const workDays = new Set(config.WORK_DAYS);
+  // The work week comes from HR's policy; it is read again before every request (kept in memory 30 s).
+  let workDays = new Set(config.WORK_DAYS);
+  router.use(wrap(async (req, res, next) => { workDays = new Set((await policy.get()).workDays); next(); }));
 
   // ── Helpers ─────────────────────────────────────────────────
   const activeUsers = () => users.find({ active: { $ne: false }, hidden: { $ne: true } }).sort({ name: 1 }).toArray();
@@ -86,6 +93,29 @@ function createHr({ db, config, requireUser, publicUser }) {
   const dayId = (userId, date) => `${userId}:${date}`;
   const hoursBetween = (a, b) => (a && b ? Math.round(((new Date(b) - new Date(a)) / 3600000) * 100) / 100 : null);
 
+  /**
+   * Working on a weekly off day (Sunday) or a company holiday earns a comp off, if HR's policy says so.
+   * One credit per person per day (_id "<userId>:<date>"); a credit HR added or removed by hand is left alone.
+   */
+  async function creditCompOff(user, date, days) {
+    const p = await policy.get();
+    if (!p.compOff.enabled || !tracksAttendance(user)) return null;
+    const hol = (await holidayMap(date, date)).get(date);
+    const offDay = !workDays.has(D.weekday(date));
+    const holiday = hol && hol.kind !== 'optional';
+    if (!((offDay && p.compOff.weeklyOff) || (holiday && p.compOff.holidays))) return null;
+    const _id = `${user._id}:${date}`;
+    const existing = await compOffs.findOne({ _id });
+    if (existing && existing.source !== 'attendance') return existing;
+    const now = new Date();
+    const doc = { _id, userId: user._id, date, days, source: 'attendance', reason: holiday ? `Worked on ${hol.name}` : `Worked on ${D.weekday(date) === 0 ? 'Sunday' : 'a weekly off day'}`, createdAt: existing?.createdAt || now, updatedAt: now };
+    await compOffs.updateOne({ _id }, { $set: doc }, { upsert: true });
+    return doc;
+  }
+  async function dropAutoCompOff(userId, date) {
+    await compOffs.deleteMany({ _id: `${userId}:${date}`, source: 'attendance' });
+  }
+
   const ALWAYS_PRESENT = 'Founders do not track attendance: you are always counted as present. Leave still works as usual.';
   router.post('/attendance/check-in', requireUser('attendance.self'), wrap(async (req, res) => {
     if (!tracksAttendance(req.user)) return res.status(400).json({ error: ALWAYS_PRESENT, exempt: true });
@@ -93,14 +123,16 @@ function createHr({ db, config, requireUser, publicUser }) {
     const existing = await attendance.findOne({ _id: dayId(req.user._id, date) });
     if (existing && existing.checkIn) return res.status(409).json({ error: 'You already checked in today', record: existing });
     const now = new Date();
-    const late = D.minutesIn(tz, now) > config.OFFICE_START_MIN + config.LATE_AFTER_MIN;
+    const p = await policy.get();
+    const late = D.minutesIn(tz, now) > policy.officeStartMin(p) + p.lateAfterMin && workDays.has(D.weekday(date));
     const record = {
       _id: dayId(req.user._id, date), userId: req.user._id, date, checkIn: now, checkOut: null, hours: null,
       mode: MODES.includes(req.body?.mode) ? req.body.mode : 'office', status: 'present', late,
       note: str(req.body?.note, 300), source: 'self', updatedAt: now,
     };
     await attendance.updateOne({ _id: record._id }, { $set: record }, { upsert: true });
-    res.status(201).json({ record });
+    const compOff = await creditCompOff(req.user, date, 1);
+    res.status(201).json({ record, compOff });
   }));
 
   router.post('/attendance/check-out', requireUser('attendance.self'), wrap(async (req, res) => {
@@ -111,9 +143,12 @@ function createHr({ db, config, requireUser, publicUser }) {
     if (rec.checkOut) return res.status(409).json({ error: 'You already checked out today', record: rec });
     const now = new Date();
     const hours = hoursBetween(rec.checkIn, now);
-    const set = { checkOut: now, hours, status: hours < config.HALF_DAY_HOURS ? 'half_day' : 'present', updatedAt: now };
+    const p = await policy.get();
+    const set = { checkOut: now, hours, status: hours < p.halfDayHours ? 'half_day' : 'present', updatedAt: now };
     if (req.body?.note) set.note = [rec.note, str(req.body.note, 300)].filter(Boolean).join(' · ');
     await attendance.updateOne({ _id: rec._id }, { $set: set });
+    // Less than a half day's work on an off day earns half a comp off.
+    await creditCompOff(req.user, date, set.status === 'half_day' ? 0.5 : 1);
     res.json({ record: { ...rec, ...set } });
   }));
 
@@ -170,7 +205,7 @@ function createHr({ db, config, requireUser, publicUser }) {
     const count = (s) => others.filter((o) => o.status === s).length;
     res.json({
       date: today,
-      officeStart: config.OFFICE_START,
+      officeStart: (await policy.get()).officeStart,
       // A founder: always present, unless on leave today.
       me: exempt ? { record: null, exempt: true, status: mine && mine.days[today].status === 'leave' ? 'leave' : 'present', ...(mine && mine.days[today].status === 'leave' ? { leaveType: mine.days[today].leaveType } : {}) } : { record, ...(mine ? mine.days[today] : {}) },
       board: others,
@@ -203,6 +238,7 @@ function createHr({ db, config, requireUser, publicUser }) {
     const b = req.body || {};
     if (b.clear === true) {
       await attendance.deleteOne({ _id: dayId(userId, date) });
+      await dropAutoCompOff(userId, date);
       return res.json({ ok: true });
     }
     if (!ATTENDANCE_STATUSES.includes(b.status)) return res.status(400).json({ error: `status must be one of ${ATTENDANCE_STATUSES.join(', ')}` });
@@ -214,20 +250,174 @@ function createHr({ db, config, requireUser, publicUser }) {
       mode: MODES.includes(b.mode) ? b.mode : 'office', late: false, note: str(b.note, 300), source: 'hr', editedBy: req.user.name, updatedAt: new Date(),
     };
     await attendance.updateOne({ _id: record._id }, { $set: record }, { upsert: true });
+    // HR marking someone present on a Sunday or holiday gives the comp off too; anything else takes an automatic one back.
+    if (b.status === 'present' || b.status === 'half_day') await creditCompOff(u, date, b.status === 'half_day' ? 0.5 : 1);
+    else await dropAutoCompOff(userId, date);
     res.json({ record });
   }));
 
   // ── Leave ───────────────────────────────────────────────────
-  async function balance(userId, year) {
-    const list = await leaves.find({ userId, status: { $in: ['approved', 'pending'] }, from: { $lte: `${year}-12-31` }, to: { $gte: `${year}-01-01` } }).toArray();
+  // How many days each type gives, and whether they carry forward, is HR's policy (src/hrPolicy.js).
+  const monthOf = (d) => d.slice(0, 7);
+  const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const monthName = (ym) => `${MONTHS[Number(ym.slice(5, 7)) - 1]} ${ym.slice(0, 4)}`;
+  const fmtDays = (n) => `${n} day${n === 1 ? '' : 's'}`;
+
+  /** Days of one request in each month: { '2026-12': 1.5 }. */
+  function daysByMonth(l, wd, hol) {
     const out = {};
-    for (const t of LEAVE_TYPES) out[t] = { allowed: config.LEAVE_POLICY[t] ?? null, used: 0, pending: 0 };
-    for (const l of list) {
-      const days = l.halfDay ? 0.5 : (await workingDays(l.from < `${year}-01-01` ? `${year}-01-01` : l.from, l.to > `${year}-12-31` ? `${year}-12-31` : l.to)).length;
-      out[l.type][l.status === 'approved' ? 'used' : 'pending'] += days;
+    if (l.halfDay) { out[monthOf(l.from)] = 0.5; return out; }
+    for (const d of D.eachDay(l.from, l.to)) {
+      if (!wd.has(D.weekday(d)) || (hol.get(d) && hol.get(d).kind !== 'optional')) continue;
+      out[monthOf(d)] = (out[monthOf(d)] || 0) + 1;
     }
-    for (const t of LEAVE_TYPES) out[t].left = out[t].allowed == null ? null : out[t].allowed - out[t].used - out[t].pending;
     return out;
+  }
+  /** First month (1–12) of `year` that gives leave to this person: the month they joined, if this year. */
+  function startMonth(u, year) {
+    const j = u?.hr?.joinedOn;
+    if (!j || !D.isDate(j) || j.slice(0, 4) < year) return 1;
+    if (j.slice(0, 4) > year) return 13;
+    return Number(j.slice(5, 7));
+  }
+  /** approved + pending requests of one type in a year, as month → days (approved and pending apart). */
+  async function usage(userId, type, year, p, excludeId) {
+    const from = `${year}-01-01`;
+    const to = `${year}-12-31`;
+    const [list, hol] = await Promise.all([
+      leaves.find({ userId, type, status: { $in: ['approved', 'pending'] }, from: { $lte: to }, to: { $gte: from } }).toArray(),
+      holidayMap(from, to),
+    ]);
+    const wd = new Set(p.workDays);
+    const used = {};
+    const pending = {};
+    for (const l of list) {
+      if (l._id === excludeId) continue;
+      for (const [m, n] of Object.entries(daysByMonth(l, wd, hol))) {
+        if (m.slice(0, 4) !== year) continue;
+        const bucket = l.status === 'approved' ? used : pending;
+        bucket[m] = (bucket[m] || 0) + n;
+      }
+    }
+    return { used, pending };
+  }
+  const sum = (o, pred = () => true) => Object.entries(o).filter(([m]) => pred(m)).reduce((t, [, n]) => t + n, 0);
+  const ym = (year, m) => `${year}-${String(m).padStart(2, '0')}`;
+
+  /** Comp off: credits earned (worked on an off day or holiday) minus comp off taken; oldest credits used first. */
+  async function compOffBalance(userId, p, today) {
+    const [credits, taken] = await Promise.all([
+      compOffs.find({ userId, days: { $gt: 0 } }).sort({ date: 1 }).toArray(),
+      leaves.find({ userId, type: 'comp_off', status: { $in: ['approved', 'pending'] } }).toArray(),
+    ]);
+    const usedDays = taken.filter((l) => l.status === 'approved').reduce((t, l) => t + (l.days || 0), 0);
+    const pendingDays = taken.filter((l) => l.status === 'pending').reduce((t, l) => t + (l.days || 0), 0);
+    let toCover = usedDays + pendingDays;
+    let available = 0;
+    let expired = 0;
+    const expiry = p.compOff.expiryDays || 0;
+    const live = [];
+    for (const c of credits) {
+      const take = Math.min(c.days, toCover);
+      toCover -= take;
+      const rest = c.days - take;
+      if (!rest) continue;
+      const expiresOn = expiry ? D.addDays(c.date, expiry) : null;
+      if (expiresOn && expiresOn < today) expired += rest;
+      else { available += rest; live.push({ date: c.date, days: rest, expiresOn }); }
+    }
+    const earned = credits.reduce((t, c) => t + c.days, 0);
+    return { earned, used: usedDays, pending: pendingDays, left: available, expired, credits: live.slice(0, 20) };
+  }
+
+  async function balance(userId, year) {
+    const p = await policy.get();
+    const u = await users.findOne({ _id: userId }, { projection: { hr: 1 } });
+    const today = D.todayIn(tz);
+    const start = startMonth(u, year);
+    const nowMonth = year < today.slice(0, 4) ? 12 : year > today.slice(0, 4) ? 1 : Number(today.slice(5, 7));
+    const out = {};
+    for (const t of p.leaveTypes) {
+      if (!t.active && !(await leaves.findOne({ userId, type: t.key, from: { $lte: `${year}-12-31` }, to: { $gte: `${year}-01-01` } }, { projection: { _id: 1 } }))) continue;
+      const base = { key: t.key, label: t.label, short: t.short, mode: t.mode, halfDay: t.halfDay, active: t.active };
+      if (t.mode === 'earned') {
+        const c = await compOffBalance(userId, p, today);
+        out[t.key] = { ...base, allowed: c.earned, used: c.used, pending: c.pending, left: c.left, expired: c.expired, credits: c.credits };
+        continue;
+      }
+      const { used, pending } = await usage(userId, t.key, year, p);
+      const usedYear = sum(used);
+      const pendingYear = sum(pending);
+      if (t.mode === 'unlimited') { out[t.key] = { ...base, allowed: null, used: usedYear, pending: pendingYear, left: null }; continue; }
+      if (t.mode === 'yearly') {
+        out[t.key] = { ...base, allowed: t.perYear, yearTotal: t.perYear, used: usedYear, pending: pendingYear, left: t.perYear - usedYear - pendingYear };
+        continue;
+      }
+      const months = Math.max(0, nowMonth - start + 1);
+      const yearTotal = t.perMonth * Math.max(0, 12 - start + 1);
+      if (t.mode === 'monthly') {
+        const m = ym(year, nowMonth);
+        const allowed = nowMonth >= start ? t.perMonth : 0;
+        out[t.key] = { ...base, perMonth: t.perMonth, month: m, allowed, yearTotal, used: used[m] || 0, pending: pending[m] || 0, left: allowed - (used[m] || 0) - (pending[m] || 0), usedYear, pendingYear };
+        continue;
+      }
+      // monthly_carry: what has built up so far this year, minus what was taken up to this month.
+      const upTo = (m) => m <= ym(year, nowMonth);
+      const accrued = t.perMonth * months;
+      const u0 = sum(used, upTo);
+      const p0 = sum(pending, upTo);
+      out[t.key] = { ...base, perMonth: t.perMonth, allowed: accrued, yearTotal, used: u0, pending: p0, left: accrued - u0 - p0, bookedAhead: usedYear + pendingYear - u0 - p0, usedYear, pendingYear };
+    }
+    return out;
+  }
+
+  /** Can this request be given under the policy? Returns an error message or null. */
+  async function checkAllowance(user, t, req, p, excludeId) {
+    if (t.mode === 'unlimited') return null;
+    const hol = await holidayMap(`${req.from.slice(0, 4)}-01-01`, `${req.to.slice(0, 4)}-12-31`);
+    const want = daysByMonth(req, new Set(p.workDays), hol);
+    if (t.mode === 'earned') {
+      const c = await compOffBalance(user._id, p, D.todayIn(tz));
+      const total = sum(want);
+      if (c.left < total) return c.left ? `Only ${fmtDays(c.left)} of comp off available` : 'No comp off available. Comp off is earned by working on a Sunday or a holiday.';
+      return null;
+    }
+    const years = [...new Set(Object.keys(want).map((m) => m.slice(0, 4)))];
+    for (const year of years) {
+      const { used, pending } = await usage(user._id, t.key, year, p, excludeId);
+      const have = {};
+      for (const o of [used, pending]) for (const [m, n] of Object.entries(o)) have[m] = (have[m] || 0) + n;
+      const mine = Object.fromEntries(Object.entries(want).filter(([m]) => m.startsWith(year)));
+      const start = startMonth(user, year);
+      const firstAsked = Math.min(...Object.keys(mine).map((m) => Number(m.slice(5, 7))));
+      if (firstAsked < start) return `${t.label} starts from the month you joined`;
+      if (t.mode === 'yearly') {
+        const left = t.perYear - sum(have);
+        if (left < sum(mine)) return `Only ${fmtDays(Math.max(0, left))} of ${t.label.toLowerCase()} left in ${year}`;
+      } else if (t.mode === 'monthly') {
+        for (const [m, n] of Object.entries(mine)) {
+          const left = t.perMonth - (have[m] || 0);
+          if (left < n) return `Only ${fmtDays(Math.max(0, left))} of ${t.label.toLowerCase()} left in ${monthName(m)} (${fmtDays(t.perMonth)} a month, not carried forward)`;
+        }
+      } else if (t.mode === 'monthly_carry') {
+        // Every month from the first one asked to December must stay within what has built up by then.
+        let cum = 0;
+        for (let m = 1; m <= 12; m++) {
+          const k = ym(year, m);
+          cum += (have[k] || 0) + (mine[k] || 0);
+          if (m < firstAsked) continue;
+          const built = t.perMonth * Math.max(0, m - start + 1);
+          if (cum > built) {
+            const k0 = ym(year, firstAsked);
+            let before = 0;
+            for (let x = 1; x <= firstAsked; x++) before += have[ym(year, x)] || 0;
+            const avail = t.perMonth * Math.max(0, firstAsked - start + 1) - before;
+            return `Only ${fmtDays(Math.max(0, avail))} of ${t.label.toLowerCase()} available by ${monthName(k0)} (${fmtDays(t.perMonth)} a month, unused days carry forward until December)`;
+          }
+        }
+      }
+    }
+    return null;
   }
 
   /** What a viewer sees of a leave request: the reason only if it is theirs or theirs to decide. */
@@ -237,6 +427,10 @@ function createHr({ db, config, requireUser, publicUser }) {
     const out = { ...l, user: owner ? { _id: owner._id, name: owner.name, team: owner.team, role: owner.role } : null, canDecide: !!decider && l.status === 'pending', mine };
     if (!mine && !decider && !can(viewer, 'leave.approve_all')) { delete out.reason; delete out.comment; }
     return out;
+  }
+  async function typeList() {
+    const p = await policy.get();
+    return { types: p.leaveTypes.filter((t) => t.active).map((t) => t.key), labels: Object.fromEntries(p.leaveTypes.map((t) => [t.key, t.label])), leaveTypes: p.leaveTypes };
   }
 
   router.get('/leave', requireUser('leave.self'), wrap(async (req, res) => {
@@ -251,34 +445,40 @@ function createHr({ db, config, requireUser, publicUser }) {
     let list = await leaves.find(filter).sort({ createdAt: -1 }).limit(500).toArray();
     list = list.map((l) => leaveView(l, req.user, byId.get(l.userId)));
     if (scope === 'approvals') list = list.filter((l) => l.canDecide);
-    res.json({ leave: list, types: LEAVE_TYPES, labels: LEAVE_LABELS });
+    res.json({ leave: list, ...(await typeList()) });
   }));
 
   router.get('/leave/balance', requireUser('leave.self'), wrap(async (req, res) => {
     const year = /^\d{4}$/.test(String(req.query.year)) ? String(req.query.year) : D.todayIn(tz).slice(0, 4);
     const userId = String(req.query.userId || req.user._id);
     if (userId !== req.user._id && !(await scopeUsers(req.user)).some((u) => u._id === userId)) return res.status(403).json({ error: 'Your role does not allow this' });
-    res.json({ year, userId, balance: await balance(userId, year), labels: LEAVE_LABELS });
+    const { labels } = await typeList();
+    res.json({ year, userId, balance: await balance(userId, year), labels });
   }));
 
   router.post('/leave', requireUser('leave.self'), wrap(async (req, res) => {
     const b = req.body || {};
-    if (!LEAVE_TYPES.includes(b.type)) return res.status(400).json({ error: `type must be one of ${LEAVE_TYPES.join(', ')}` });
+    const p = await policy.get();
+    const t = policy.typeOf(p, str(b.type, 30));
+    if (!t || !t.active) return res.status(400).json({ error: `type must be one of ${p.leaveTypes.filter((x) => x.active).map((x) => x.key).join(', ')}` });
     const from = str(b.from, 10);
     const to = str(b.to, 10) || from;
     if (!D.isDate(from) || !D.isDate(to) || to < from) return res.status(400).json({ error: 'Pick a start and end date (the end on or after the start)' });
     if (D.eachDay(from, to).length > 90) return res.status(400).json({ error: 'A leave request can cover at most 90 days. Split it up.' });
     const halfDay = b.halfDay === true && from === to;
-    const days = halfDay ? 0.5 : (await workingDays(from, to)).length;
+    if (halfDay && !t.halfDay) return res.status(400).json({ error: `${t.label} cannot be taken as half a day` });
+    const halfOf = halfDay ? (b.halfOf === 'second' ? 'second' : 'first') : null;
+    const days = halfDay ? ((await workingDays(from, to)).length ? 0.5 : 0) : (await workingDays(from, to)).length;
     if (!days) return res.status(400).json({ error: 'Those dates are all holidays or weekly offs' });
     const overlap = await leaves.findOne({ userId: req.user._id, status: { $in: ['pending', 'approved'] }, from: { $lte: to }, to: { $gte: from } });
-    if (overlap) return res.status(409).json({ error: `You already have leave from ${overlap.from} to ${overlap.to}` });
-    if (b.type !== 'unpaid') {
-      const bal = (await balance(req.user._id, from.slice(0, 4)))[b.type];
-      if (bal.left !== null && bal.left < days) return res.status(400).json({ error: `Only ${bal.left} days of ${LEAVE_LABELS[b.type].toLowerCase()} left this year` });
-    }
+    // Two half days on the same date (morning and afternoon) are allowed; anything else that overlaps is not.
+    const halves = overlap && halfDay && overlap.halfDay && overlap.from === from && overlap.halfOf && overlap.halfOf !== halfOf
+      && !(await leaves.findOne({ userId: req.user._id, status: { $in: ['pending', 'approved'] }, from, halfOf }));
+    if (overlap && !halves) return res.status(409).json({ error: `You already have leave from ${overlap.from} to ${overlap.to}` });
+    const short = await checkAllowance(req.user, t, { from, to, halfDay }, p);
+    if (short) return res.status(400).json({ error: short });
     const now = new Date();
-    const doc = { _id: crypto.randomUUID(), userId: req.user._id, type: b.type, from, to, halfDay, days, reason: str(b.reason, 1000), status: 'pending', decidedBy: null, decidedAt: null, comment: '', createdAt: now, updatedAt: now };
+    const doc = { _id: crypto.randomUUID(), userId: req.user._id, type: t.key, typeLabel: t.label, from, to, halfDay, halfOf, days, reason: str(b.reason, 1000), status: 'pending', decidedBy: null, decidedAt: null, comment: '', createdAt: now, updatedAt: now };
     await leaves.insertOne(doc);
     res.status(201).json({ leave: leaveView(doc, req.user, req.user) });
   }));
@@ -302,6 +502,34 @@ function createHr({ db, config, requireUser, publicUser }) {
     if (!['pending', 'approved'].includes(l.status)) return res.status(409).json({ error: `This request is already ${l.status}` });
     if (l.status === 'approved' && l.from <= D.todayIn(tz)) return res.status(409).json({ error: 'This leave has started. Ask HR to change it.' });
     await leaves.updateOne({ _id: l._id }, { $set: { status: 'cancelled', updatedAt: new Date() } });
+    res.json({ ok: true });
+  }));
+
+  // ── Comp offs ───────────────────────────────────────────────
+  //   GET    /leave/comp-offs?userId=      credits (yours; your team for leads; anyone for HR)
+  //   POST   /leave/comp-offs              { userId, date, days: 0.5|1, note }   HR adds one by hand
+  //   DELETE /leave/comp-offs/:id          HR removes one (a credit given by mistake)
+  router.get('/leave/comp-offs', requireUser('leave.self'), wrap(async (req, res) => {
+    const userId = String(req.query.userId || req.user._id);
+    if (userId !== req.user._id && !(await scopeUsers(req.user)).some((u) => u._id === userId)) return res.status(403).json({ error: 'Your role does not allow this' });
+    const p = await policy.get();
+    const list = await compOffs.find({ userId }).sort({ date: -1 }).limit(200).toArray();
+    res.json({ compOffs: list, balance: await compOffBalance(userId, p, D.todayIn(tz)), canEdit: can(req.user, 'hr.policy') });
+  }));
+  router.post('/leave/comp-offs', requireUser('hr.policy'), wrap(async (req, res) => {
+    const b = req.body || {};
+    const u = await users.findOne({ _id: str(b.userId, 60), hidden: { $ne: true }, deleted: { $ne: true } });
+    if (!u) return res.status(404).json({ error: 'Person not found' });
+    const date = str(b.date, 10);
+    if (!D.isDate(date)) return res.status(400).json({ error: 'date must look like 2026-12-06' });
+    const days = Number(b.days) === 0.5 ? 0.5 : 1;
+    const doc = { _id: `${u._id}:${date}`, userId: u._id, date, days, source: 'hr', reason: str(b.note, 300) || 'Added by HR', by: req.user.name, createdAt: new Date(), updatedAt: new Date() };
+    await compOffs.updateOne({ _id: doc._id }, { $set: doc }, { upsert: true });
+    res.status(201).json({ compOff: doc });
+  }));
+  router.delete('/leave/comp-offs/:id', requireUser('hr.policy'), wrap(async (req, res) => {
+    const r = await compOffs.deleteOne({ _id: String(req.params.id) });
+    if (!r.deletedCount) return res.status(404).json({ error: 'Comp off not found' });
     res.json({ ok: true });
   }));
 
@@ -395,10 +623,10 @@ function createHr({ db, config, requireUser, publicUser }) {
       ].filter(Boolean)),
       ...visits,
     ].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
-    res.json({ from, to, today, items, workDays: config.WORK_DAYS });
+    res.json({ from, to, today, items, workDays: [...workDays] });
   }));
 
-  return { router, scopeUsers, canDecide, publicUser, LEAVE_TYPES };
+  return { router, scopeUsers, canDecide, publicUser, LEAVE_TYPES, creditCompOff };
 }
 
 module.exports = { createHr, LEAVE_TYPES, LEAVE_LABELS, LEAVE_STATUSES, ATTENDANCE_STATUSES, EVENT_KINDS, HOLIDAY_KINDS };

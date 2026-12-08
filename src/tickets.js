@@ -35,13 +35,21 @@
  * The 1.14 addresses (/project-events/…, /projects/:id/events, /event-photos/…) still answer, so the
  * Android app 1.3.0 keeps working until it is updated.
  *
- * Who may do what:
- *   - Everyone signed in may raise a ticket, read every ticket, post updates and photos, and tag people.
+ *   POST   /tickets/:id/ping                   { userIds?, department?, taskIds?, text? } ask for a status update (1.17)
+ *
+ * Who may do what (1.17: checked here, on the server, for every call):
+ *   - Everyone signed in may raise a ticket, read its header and general updates, post updates and photos, tag people.
  *   - Founders, HR, leads (and people with lead powers) and the super user ("managers") assign: they pick
  *     the person in charge and the team under them, and may change anything on any ticket.
- *   - The person in charge runs the ticket: adds or removes team members, builds the task list, approves.
- *   - The team (assignees) and whoever a task is given to move tasks along. A task waiting for approval is
- *     approved (done or not done) by the person in charge or a manager.
+ *   - The person in charge has temporary powers on that one ticket, until it is closed: builds the team (each
+ *     member in a department: Software, Electrical, Mechanical…), builds and changes the task list, moves any
+ *     task, approves, changes the ticket's status, and pings members for a status update.
+ *   - Departments: each task belongs to a department (or none: "General"). A team member sees the tasks of
+ *     their own department, the general ones and the ones given to them, nothing else, and the timeline
+ *     hides the other departments' task updates. The person in charge, whoever raised the ticket and the
+ *     managers see everything.
+ *   - A member moves only their own tasks (given to them), or takes an open task of their department.
+ *     A task waiting for approval is approved (done or not done) by the person in charge or a manager.
  *   - Whoever raised it may still correct its title and description. Closing: managers and the person in charge.
  *
  * Collections: tickets, ticket_tasks (one document per task, so two people ticking tasks never overwrite
@@ -78,6 +86,9 @@ const MAX_PHOTO_CHARS = 1600000;
 const MAX_THUMB_CHARS = 120000;
 const PHOTO_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 const NOTIFICATION_DAYS = 120;
+// Departments a ticket's work is split into. The hub's team names are added to these.
+const DEFAULT_DEPARTMENTS = ['Software', 'Electrical', 'Mechanical', 'Hardware', 'Production', 'Quality', 'Purchase', 'Service'];
+const PING_GAP_MS = 2 * 60 * 1000; // the same person is pinged on the same ticket at most every 2 minutes
 
 function createTickets({ db, requireUser, live }) {
   const tickets = db.collection('tickets');
@@ -101,10 +112,24 @@ function createTickets({ db, requireUser, live }) {
   const isManager = (u) => can(u, 'tickets.assign');
   const isOwner = (u, t) => !!t.ownerId && t.ownerId === u._id;
   const isAssignee = (u, t) => (t.assignees || []).some((a) => a.userId === u._id);
-  const canAssign = (u, t) => isManager(u) || isOwner(u, t);
+  // The person in charge's powers are temporary: they end when the ticket is closed.
+  const ownerActive = (u, t) => isOwner(u, t) && t.status !== 'closed';
+  const canAssign = (u, t) => isManager(u) || ownerActive(u, t);
   const canEdit = (u, t) => canAssign(u, t) || t.reporterId === u._id;
-  const canSetStatus = (u, t) => canAssign(u, t) || isAssignee(u, t);
-  const canWorkTask = (u, t, task) => canAssign(u, t) || isAssignee(u, t) || (task && task.assigneeId === u._id);
+  // A team member may only hand the ticket back for review (waiting approval); the rest is the runners'.
+  const canSetStatus = (u, t, status) => canAssign(u, t) || (isAssignee(u, t) && status === 'waiting_approval' && t.status !== 'closed');
+  /** Sees every task and every task update: managers, the person in charge, whoever raised it. */
+  const seesAll = (u, t) => isManager(u) || isOwner(u, t) || t.reporterId === u._id;
+  const deptKey = (d) => String(d || '').trim().toLowerCase();
+  /** The departments this person works in on this ticket. */
+  const myDepts = (u, t) => (t.assignees || []).filter((a) => a.userId === u._id && a.department).map((a) => deptKey(a.department));
+  const deptVisible = (u, t, dept) => !dept || seesAll(u, t) || myDepts(u, t).includes(deptKey(dept));
+  const taskVisible = (u, t, task) => !!task && (task.assigneeId === u._id || deptVisible(u, t, task.department));
+  /** Moves a task along: the runners, whoever it is given to, or a member of its department taking an open task. */
+  const canWorkTask = (u, t, task) => !!task && (canAssign(u, t) || task.assigneeId === u._id
+    || (!task.assigneeId && !!task.department && myDepts(u, t).includes(deptKey(task.department)) && t.status !== 'closed'));
+  const entryVisible = (u, t, e) => (!e.department && !(e.private && e.private.length)) || seesAll(u, t)
+    || (e.department ? myDepts(u, t).includes(deptKey(e.department)) : false) || (e.private || []).includes(u._id);
   const actorName = (u) => (u.hidden ? 'Nextup' : u.name);
   const typeName = (t) => (t.type === 'custom' ? t.typeLabel || 'Other' : TYPE_LABELS[t.type] || t.type);
 
@@ -133,6 +158,25 @@ function createTickets({ db, requireUser, live }) {
     for (const u of await people()) if (u.team) map.set(u.team, (map.get(u.team) || 0) + 1);
     return [...map.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => a.name.localeCompare(b.name));
   }
+  async function departmentList() {
+    const map = new Map(DEFAULT_DEPARTMENTS.map((d) => [d.toLowerCase(), d]));
+    for (const t of await teamNames()) if (!map.has(t.name.toLowerCase())) map.set(t.name.toLowerCase(), t.name);
+    return [...map.values()];
+  }
+  /** A department as typed, in the spelling of the known one ('software' → 'Software'); '' for none. */
+  async function department(v) {
+    const s = str(v, 40).replace(/\s+/g, ' ');
+    if (!s) return '';
+    const known = (await departmentList()).find((d) => d.toLowerCase() === s.toLowerCase());
+    return known || s.replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  /** A new team member's department: their team, if it is one of the departments. */
+  async function defaultDepartment(u) {
+    if (!u?.team) return '';
+    return (await departmentList()).find((d) => d.toLowerCase() === u.team.toLowerCase()) || '';
+  }
+  const member = async (u, dept) => ({ userId: u._id, name: u.name, team: u.team || '', department: dept !== undefined ? await department(dept) : await defaultDepartment(u) });
+
   /** Who hears about a new ticket nobody is in charge of yet: founders, HR, and the leads of the reporter's team (all leads if none). */
   async function triagers(reporter) {
     const all = (await people()).filter((u) => isManager(u) && u._id !== reporter._id);
@@ -148,14 +192,21 @@ function createTickets({ db, requireUser, live }) {
     delete out.involvedIds;
     delete out.searchText;
     out.can = {
-      assign: canAssign(u, t), owner: isManager(u), status: canSetStatus(u, t), close: canAssign(u, t), edit: canEdit(u, t),
-      tasks: canAssign(u, t), work: canWorkTask(u, t), delete: can(u, 'tickets.delete'),
+      assign: canAssign(u, t), owner: isManager(u), status: canAssign(u, t), askApproval: canSetStatus(u, t, 'waiting_approval'), close: canAssign(u, t), edit: canEdit(u, t),
+      tasks: canAssign(u, t), work: canAssign(u, t), ping: canAssign(u, t), seeAll: seesAll(u, t), delete: can(u, 'tickets.delete'),
     };
+    out.myDepartments = (t.assignees || []).filter((a) => a.userId === u._id && a.department).map((a) => a.department);
+    out.inCharge = isOwner(u, t);
+    if (out.lastLog && !entryVisible(u, t, out.lastLog)) out.lastLog = { ...out.lastLog, text: 'Task update (another department)' };
     out.mine = mineOf(t, u);
     return out;
   }
   const ROW = { description: 0, involvedIds: 0, searchText: 0 };
-  const rowView = (t, u) => ({ ...t, mine: mineOf(t, u), involvedIds: undefined });
+  const rowView = (t, u) => {
+    const out = { ...t, mine: mineOf(t, u), involvedIds: undefined };
+    if (out.lastLog && !entryVisible(u, t, out.lastLog)) out.lastLog = { ...out.lastLog, text: 'Task update (another department)' };
+    return out;
+  };
   const searchTextOf = (t) => [t.ref, t.oldRef, t.title, t.description, t.subject?.label, t.subject?.ref, t.projectName, t.serial, t.ownerName, t.reporterName, typeName(t)].filter(Boolean).join(' ').toLowerCase();
 
   async function notifyPeople(userIds, actor, t, { reason, text }) {
@@ -177,11 +228,11 @@ function createTickets({ db, requireUser, live }) {
 
   async function append(t, actor, entry, { extraInc = {}, extraSet = {} } = {}) {
     const now = new Date();
-    const doc = { _id: crypto.randomUUID(), eventId: t._id, projectId: t.projectId || null, at: now, byId: actor._id, by: actorName(actor), kind: 'comment', text: '', photos: [], tags: { users: [], teams: [] }, ...entry };
+    const doc = { _id: crypto.randomUUID(), eventId: t._id, projectId: t.projectId || null, at: now, byId: actor._id, by: actorName(actor), kind: 'comment', text: '', photos: [], tags: { users: [], teams: [] }, department: '', private: [], ...entry };
     const summary = doc.text || (doc.photos.length ? `${doc.photos.length} photo${doc.photos.length === 1 ? '' : 's'}` : doc.kind);
     await Promise.all([
       logWriter.add(doc),
-      touch.touch(t._id, { inc: { logCount: 1, ...extraInc }, set: { lastActivityAt: now, updatedAt: now, lastLog: { by: doc.by, text: summary.slice(0, 160), at: now, kind: doc.kind }, ...extraSet } }),
+      touch.touch(t._id, { inc: { logCount: 1, ...extraInc }, set: { lastActivityAt: now, updatedAt: now, lastLog: { by: doc.by, text: summary.slice(0, 160), at: now, kind: doc.kind, department: doc.department || '', private: doc.private || [] }, ...extraSet } }),
     ]);
     return doc;
   }
@@ -293,6 +344,7 @@ function createTickets({ db, requireUser, live }) {
       taskStatuses: TASK_STATUSES, taskStatusLabels: TASK_STATUS_LABELS, priorities: PRIORITIES, subjectKinds: SUBJECT_KINDS, subjectLabels: SUBJECT_LABELS,
       canAssign: isManager(req.user),
       teams: await teamNames(),
+      departments: await departmentList(),
       people: (await people()).map((u) => ({ _id: u._id, name: u.name, team: u.team || '', role: u.role, title: u.title || '', manager: isManager(u) })),
     });
   });
@@ -370,16 +422,34 @@ function createTickets({ db, requireUser, live }) {
   router.get(['/tickets/:id', '/project-events/:id'], requireUser('tickets.view'), wrap(async (req, res) => {
     const t = await loadTicket(req, res);
     if (!t) return;
-    const [entries, taskDocs] = await Promise.all([log.find({ eventId: t._id }).sort({ at: -1 }).limit(PAGE + 1).toArray(), taskList(t._id)]);
+    const [page, taskDocs] = await Promise.all([visibleLog(t, req.user, null), taskList(t._id)]);
     const view = ticketView(t, req.user);
-    res.json({ ticket: view, event: view, tasks: taskDocs.map((k) => ({ ...k, canWork: canWorkTask(req.user, t, k) })), log: entries.slice(0, PAGE), more: entries.length > PAGE });
+    const shown = taskDocs.filter((k) => taskVisible(req.user, t, k));
+    view.hiddenTasks = taskDocs.length - shown.length;
+    res.json({ ticket: view, event: view, tasks: shown.map((k) => ({ ...k, canWork: canWorkTask(req.user, t, k) })), log: page.log, more: page.more });
   }));
 
+  /** One page of the timeline this person may see (other departments' task updates left out). */
+  async function visibleLog(t, u, before) {
+    const out = [];
+    let cursor = before;
+    let more = false;
+    for (let round = 0; round < 10 && out.length <= PAGE; round++) {
+      const filter = { eventId: t._id, ...(cursor ? { at: { $lt: cursor } } : {}) };
+      const batch = await log.find(filter).sort({ at: -1 }).limit(PAGE * 2).toArray();
+      for (const e of batch) if (entryVisible(u, t, e)) out.push(e);
+      if (batch.length < PAGE * 2) { more = out.length > PAGE; break; }
+      cursor = batch[batch.length - 1].at;
+      more = true;
+    }
+    return { log: out.slice(0, PAGE).map(({ private: p, ...e }) => e), more: more || out.length > PAGE };
+  }
   router.get(['/tickets/:id/log', '/project-events/:id/log'], requireUser('tickets.view'), wrap(async (req, res) => {
     const before = new Date(String(req.query.before || ''));
     if (Number.isNaN(before.getTime())) return res.status(400).json({ error: 'before must be a date and time' });
-    const entries = await log.find({ eventId: String(req.params.id), at: { $lt: before } }).sort({ at: -1 }).limit(PAGE + 1).toArray();
-    res.json({ log: entries.slice(0, PAGE), more: entries.length > PAGE });
+    const t = await loadTicket(req, res);
+    if (!t) return;
+    res.json(await visibleLog(t, req.user, before));
   }));
 
   // ── creating ──────────────────────────────────────────────────
@@ -398,7 +468,9 @@ function createTickets({ db, requireUser, live }) {
     let owner = ownerId ? (found.get(ownerId) || (ownerId === req.user._id ? req.user : null)) : null;
     if (ownerId && !owner) return res.status(400).json({ error: 'The person in charge must be someone in the hub' });
     if (!owner) ownerId = null;
-    const assignees = assigneeIds.filter((x) => x !== ownerId).map((x) => found.get(x)).filter(Boolean).map((u) => ({ userId: u._id, name: u.name, team: u.team || '' }));
+    const deptOf = b.assigneeDepartments && typeof b.assigneeDepartments === 'object' ? b.assigneeDepartments : {};
+    const assignees = [];
+    for (const u of assigneeIds.filter((x) => x !== ownerId).map((x) => found.get(x)).filter(Boolean)) assignees.push(await member(u, deptOf[u._id]));
     const tags = await resolveTags(b);
     const now = new Date();
     const t = {
@@ -456,8 +528,8 @@ function createTickets({ db, requireUser, live }) {
     let sub = null;
     if (b.subject !== undefined) { sub = await resolveSubject(b.subject); if (sub.error) return res.status(400).json({ error: sub.error }); }
     const onlyStatus = Object.keys(value).every((k) => k === 'status') && !sub;
-    if (onlyStatus ? !canSetStatus(req.user, t) : !canEdit(req.user, t)) {
-      return res.status(403).json({ error: onlyStatus ? 'Only the people on this ticket, the person in charge, or a lead can change its status' : 'Only whoever raised it, the person in charge, or a lead can change this ticket' });
+    if (onlyStatus ? !canSetStatus(req.user, t, value.status) : !canEdit(req.user, t)) {
+      return res.status(403).json({ error: onlyStatus ? 'Only the person in charge, HR, a lead or a founder can change its status. Team members update their own tasks, or mark the ticket waiting approval.' : 'Only whoever raised it, the person in charge, or a lead can change this ticket' });
     }
     if (value.status === 'closed' && t.status !== 'closed' && !canAssign(req.user, t)) return res.status(403).json({ error: 'Only the person in charge or a lead can close a ticket. Mark it resolved or waiting approval.' });
     const changes = [];
@@ -488,7 +560,11 @@ function createTickets({ db, requireUser, live }) {
     if (!t) return;
     if (!canAssign(req.user, t)) return res.status(403).json({ error: 'Only HR, a lead, a founder or the person in charge can assign people to this ticket' });
     const b = req.body || {};
-    const add = ids(b.add, 20);
+    // add: [userId] or [{ userId, department }]; departments: { userId: 'Software' } moves people already on it.
+    const addList = (Array.isArray(b.add) ? b.add : []).slice(0, 20).map((x) => (x && typeof x === 'object' ? { id: str(x.userId, 60), department: x.department } : { id: str(x, 60) })).filter((x) => x.id);
+    const addDept = new Map(addList.filter((x) => x.department !== undefined).map((x) => [x.id, x.department]));
+    const add = [...new Set(addList.map((x) => x.id))];
+    const moveDept = b.departments && typeof b.departments === 'object' && !Array.isArray(b.departments) ? Object.entries(b.departments).slice(0, 50) : [];
     const remove = new Set(ids(b.remove, 50));
     const ownerId = str(b.ownerId, 60);
     if (ownerId && ownerId !== t.ownerId && !isManager(req.user)) return res.status(403).json({ error: 'Only HR, a lead or a founder can change who is in charge' });
@@ -497,17 +573,24 @@ function createTickets({ db, requireUser, live }) {
     const newOwner = ownerId && ownerId !== t.ownerId ? found.get(ownerId) : null;
     const finalOwner = newOwner ? newOwner._id : t.ownerId;
     const before = new Map((t.assignees || []).map((a) => [a.userId, a]));
-    const assignees = (t.assignees || []).filter((a) => !remove.has(a.userId) && a.userId !== finalOwner);
+    const assignees = (t.assignees || []).filter((a) => !remove.has(a.userId) && a.userId !== finalOwner).map((a) => ({ ...a }));
     const added = [];
     for (const x of add) {
       const u = found.get(x);
-      if (u && u._id !== finalOwner && !assignees.some((a) => a.userId === u._id)) { assignees.push({ userId: u._id, name: u.name, team: u.team || '' }); added.push(u); }
+      if (u && u._id !== finalOwner && !assignees.some((a) => a.userId === u._id)) { assignees.push(await member(u, addDept.get(u._id))); added.push(u); }
+    }
+    const moved = [];
+    for (const [userId, dept] of moveDept) {
+      const a = assignees.find((x) => x.userId === userId);
+      if (!a) continue;
+      const d = await department(dept);
+      if (d !== (a.department || '')) { a.department = d; moved.push(`${a.name} → ${d || 'no department'}`); }
     }
     // The old person in charge stays on the team (they know the story), unless taken off.
-    if (newOwner && t.ownerId && !remove.has(t.ownerId) && !assignees.some((a) => a.userId === t.ownerId)) assignees.push({ userId: t.ownerId, name: t.ownerName, team: '' });
+    if (newOwner && t.ownerId && !remove.has(t.ownerId) && !assignees.some((a) => a.userId === t.ownerId)) assignees.push({ userId: t.ownerId, name: t.ownerName, team: '', department: '' });
     if (assignees.length > 20) return res.status(400).json({ error: 'At most 20 people on one ticket' });
     const removed = [...before.values()].filter((a) => remove.has(a.userId));
-    if (!added.length && !removed.length && !newOwner) return res.json({ ticket: ticketView(t, req.user), event: ticketView(t, req.user) });
+    if (!added.length && !removed.length && !newOwner && !moved.length) return res.json({ ticket: ticketView(t, req.user), event: ticketView(t, req.user) });
     const now = new Date();
     const set = { assignees, updatedAt: now };
     if (newOwner) Object.assign(set, { ownerId: newOwner._id, ownerName: newOwner.name, assignedById: req.user._id, assignedByName: actorName(req.user), assignedAt: now });
@@ -518,7 +601,8 @@ function createTickets({ db, requireUser, live }) {
     await tickets.updateOne({ _id: t._id }, { $set: set, ...(joined.length ? { $addToSet: { involvedIds: { $each: joined } } } : {}) });
     const parts = [
       newOwner && `${newOwner.name} is in charge`,
-      added.length && `Team: added ${added.map((u) => u.name).join(', ')}`,
+      added.length && `Team: added ${added.map((u) => { const a = assignees.find((x) => x.userId === u._id); return a?.department ? `${u.name} (${a.department})` : u.name; }).join(', ')}`,
+      moved.length && `Departments: ${moved.join(', ')}`,
       removed.length && `Took off ${removed.map((a) => a.name).join(', ')}`,
       set.status && 'Status: In progress',
     ].filter(Boolean);
@@ -556,18 +640,28 @@ function createTickets({ db, requireUser, live }) {
     if (who.error) return res.status(400).json({ error: who.error });
     const due = str(b.dueDate, 10);
     if (due && !D.isDate(due)) return res.status(400).json({ error: 'dueDate must look like 2026-12-01' });
+    // The task's department: as given, else the department of whoever it is given to on this ticket.
+    const onTeam = who.user ? (t.assignees || []).find((a) => a.userId === who.user._id) : null;
+    const dept = b.department !== undefined ? await department(b.department) : (onTeam?.department || (who.user ? await defaultDepartment(who.user) : ''));
+    // Giving a task to someone not on the team puts them on it, in that department.
+    if (who.user && !onTeam && who.user._id !== t.ownerId) {
+      const m = await member(who.user, dept);
+      if ((t.assignees || []).length >= 20) return res.status(400).json({ error: 'At most 20 people on one ticket' });
+      t.assignees = [...(t.assignees || []), m];
+      await tickets.updateOne({ _id: t._id }, { $set: { assignees: t.assignees } });
+    }
     const last = await tasks.find({ ticketId: t._id }).sort({ order: -1 }).limit(1).toArray();
     let order = last.length ? last[0].order : 0;
     const now = new Date();
     const docs = lines.map((text) => ({
-      _id: crypto.randomUUID(), ticketId: t._id, order: ++order, text, status: 'pending', ...who.value, dueDate: due || null,
+      _id: crypto.randomUUID(), ticketId: t._id, order: ++order, text, status: 'pending', ...who.value, department: dept, dueDate: due || null,
       createdById: req.user._id, createdBy: actorName(req.user), createdAt: now, updatedAt: now, updatedBy: actorName(req.user),
       history: [{ at: now, byId: req.user._id, by: actorName(req.user), status: 'pending', note: 'Added' }],
     }));
     for (const d of docs) await tasks.insertOne(d);
     if (who.user && !(t.involvedIds || []).includes(who.user._id)) await tickets.updateOne({ _id: t._id }, { $addToSet: { involvedIds: who.user._id } });
     await afterTasks(t);
-    await append(t, req.user, { kind: 'task', text: `Task${docs.length > 1 ? 's' : ''} added: ${docs.map((d) => d.text).join('; ')}${who.user ? ` (for ${who.user.name})` : ''}` });
+    await append(t, req.user, { kind: 'task', department: dept, text: `${dept ? `${dept} · ` : ''}Task${docs.length > 1 ? 's' : ''} added: ${docs.map((d) => d.text).join('; ')}${who.user ? ` (for ${who.user.name})` : ''}` });
     if (who.user) await notifyPeople([who.user._id], req.user, t, { reason: 'task', text: `gave you a task: “${docs[0].text.slice(0, 120)}”${docs.length > 1 ? ` and ${docs.length - 1} more` : ''}` });
     res.status(201).json({ tasks: docs, task: docs[0] });
   }));
@@ -576,12 +670,12 @@ function createTickets({ db, requireUser, live }) {
     const t = await loadTicket(req, res);
     if (!t) return;
     const task = await tasks.findOne({ _id: String(req.params.taskId), ticketId: t._id });
-    if (!task) return res.status(404).json({ error: 'Task not found' });
+    if (!task || !taskVisible(req.user, t, task)) return res.status(404).json({ error: 'Task not found' });
     const b = req.body || {};
     const set = {};
     const said = [];
     const runner = canAssign(req.user, t);
-    if (b.text !== undefined || b.assigneeId !== undefined || b.dueDate !== undefined) {
+    if (b.text !== undefined || b.assigneeId !== undefined || b.dueDate !== undefined || b.department !== undefined) {
       if (!runner) return res.status(403).json({ error: 'Only the person in charge, HR, a lead or a founder can change a task' });
       if (b.text !== undefined) { const v = str(b.text, 300); if (!v) return res.status(400).json({ error: 'Write the task' }); if (v !== task.text) { set.text = v; said.push(`renamed to “${v}”`); } }
       if (b.dueDate !== undefined) { const v = str(b.dueDate, 10); if (v && !D.isDate(v)) return res.status(400).json({ error: 'dueDate must look like 2026-12-01' }); if ((v || null) !== task.dueDate) { set.dueDate = v || null; said.push(v ? `due ${v}` : 'no due date'); } }
@@ -590,10 +684,13 @@ function createTickets({ db, requireUser, live }) {
         if (who.error) return res.status(400).json({ error: who.error });
         if (who.value.assigneeId !== task.assigneeId) { Object.assign(set, who.value); said.push(who.user ? `given to ${who.user.name}` : 'nobody on it'); set._newAssignee = who.user || null; }
       }
+      if (b.department !== undefined) { const d = await department(b.department); if (d !== (task.department || '')) { set.department = d; said.push(`department ${d || 'General'}`); } }
     }
     if (b.status !== undefined) {
       if (!TASK_STATUSES.includes(b.status)) return res.status(400).json({ error: `status must be one of ${TASK_STATUSES.join(', ')}` });
-      if (!canWorkTask(req.user, t, task)) return res.status(403).json({ error: 'Only the people on this ticket can move its tasks' });
+      if (!canWorkTask(req.user, t, task)) return res.status(403).json({ error: task.assigneeId ? `Only ${task.assigneeName || 'the person it is given to'}, the person in charge or a lead can move this task` : 'Only the person in charge, a lead, or someone in its department can move this task' });
+      // A member taking an open task of their department: it becomes theirs.
+      if (!task.assigneeId && !runner) { set.assigneeId = req.user._id; set.assigneeName = req.user.name; said.push(`taken by ${req.user.name}`); }
       if (task.status === 'waiting_approval' && FINISHED_TASK.includes(b.status) && !runner) return res.status(403).json({ error: 'This task is waiting for approval: the person in charge or a lead marks it done or not done' });
       if (b.status !== task.status) { set.status = b.status; said.push(TASK_STATUS_LABELS[b.status]); }
     }
@@ -608,7 +705,8 @@ function createTickets({ db, requireUser, live }) {
     await tasks.updateOne({ _id: task._id }, { $set: set, $push: { history: entry } });
     if (newAssignee && !(t.involvedIds || []).includes(newAssignee._id)) await tickets.updateOne({ _id: t._id }, { $addToSet: { involvedIds: newAssignee._id } });
     const c = await afterTasks(t);
-    await append(t, req.user, { kind: 'task', text: `Task “${(set.text || task.text).slice(0, 120)}”: ${said.join(', ')}${note ? `\n${note}` : ''}`, meta: { taskId: task._id, status: set.status || null } });
+    const taskDept = set.department !== undefined ? set.department : (task.department || '');
+    await append(t, req.user, { kind: 'task', department: taskDept, text: `${taskDept ? `${taskDept} · ` : ''}Task “${(set.text || task.text).slice(0, 120)}”: ${said.join(', ')}${note ? `\n${note}` : ''}`, meta: { taskId: task._id, status: set.status || null } });
     if (set.status === 'waiting_approval') await notifyPeople([t.ownerId, t.assignedById].filter(Boolean), req.user, t, { reason: 'approval', text: `asks you to approve “${task.text.slice(0, 100)}”` });
     else if (set.status && task.status === 'waiting_approval') {
       const asked = (task.history || []).slice().reverse().find((h) => h.status === 'waiting_approval' && h.byId);
@@ -619,7 +717,8 @@ function createTickets({ db, requireUser, live }) {
     if (c.taskCount && c.taskFinished === c.taskCount && OPEN_STATUSES.includes(t.status) && set.status && FINISHED_TASK.includes(set.status)) {
       await notifyPeople([t.ownerId].filter(Boolean), req.user, t, { reason: 'status', text: 'finished the last task. The ticket can be resolved' });
     }
-    res.json({ task: { ...(await tasks.findOne({ _id: task._id })), canWork: canWorkTask(req.user, t, task) }, counts: c });
+    const after = await tasks.findOne({ _id: task._id });
+    res.json({ task: { ...after, canWork: canWorkTask(req.user, t, after) }, counts: c });
   }));
 
   router.delete('/tickets/:id/tasks/:taskId', requireUser('tickets.view'), wrap(async (req, res) => {
@@ -630,7 +729,7 @@ function createTickets({ db, requireUser, live }) {
     if (!task) return res.status(404).json({ error: 'Task not found' });
     await tasks.deleteOne({ _id: task._id });
     const c = await afterTasks(t);
-    await append(t, req.user, { kind: 'task', text: `Task removed: “${task.text.slice(0, 120)}”` });
+    await append(t, req.user, { kind: 'task', department: task.department || '', text: `Task removed: “${task.text.slice(0, 120)}”` });
     res.json({ ok: true, counts: c });
   }));
 
@@ -643,16 +742,58 @@ function createTickets({ db, requireUser, live }) {
     const pics = await photosFor(t, b.photoIds);
     const tags = await resolveTags(b);
     if (!text && !pics.length) return res.status(400).json({ error: 'Write an update or add a photo' });
+    // An update for one department only (its members, the person in charge, whoever raised it and the managers see it).
+    const dept = b.department ? await department(b.department) : '';
+    if (dept && !seesAll(req.user, t) && !myDepts(req.user, t).includes(deptKey(dept))) return res.status(403).json({ error: `You are not in ${dept} on this ticket` });
     const newIds = tags.tagUsers.map((x) => x.userId).filter((x) => !(t.involvedIds || []).includes(x));
     const newTeams = tags.tagTeams.filter((x) => !(t.teams || []).includes(x));
     if (newIds.length || newTeams.length) await tickets.updateOne({ _id: t._id }, { $addToSet: { involvedIds: { $each: newIds }, teams: { $each: newTeams } } });
-    const entry = await append(t, req.user, { kind: 'comment', text, photos: pics, tags: { users: tags.tagUsers, teams: tags.tagTeams } }, { extraInc: { photoCount: pics.length } });
+    const entry = await append(t, req.user, { kind: 'comment', text, photos: pics, department: dept, tags: { users: tags.tagUsers, teams: tags.tagTeams } }, { extraInc: { photoCount: pics.length } });
     const tagged = new Set(tags.notifyIds);
+    // A department-only update reaches only the people who can read it.
+    const reads = (x) => !dept || x === t.ownerId || x === t.reporterId || (t.assignees || []).some((a) => a.userId === x && deptKey(a.department) === deptKey(dept));
     const snippet = text ? `: “${text.slice(0, 120)}${text.length > 120 ? '…' : ''}”` : ` (${pics.length} photo${pics.length === 1 ? '' : 's'})`;
-    const sent = await notifyPeople([...tagged], req.user, t, { reason: 'tagged', text: `tagged you${tags.tagTeams.length ? ` and ${tags.tagTeams.join(', ')}` : ''}${snippet}` });
-    const team = [t.ownerId, t.reporterId, ...(t.assignees || []).map((a) => a.userId)].filter((x) => x && !tagged.has(x));
+    const sent = await notifyPeople([...tagged].filter(reads), req.user, t, { reason: 'tagged', text: `tagged you${tags.tagTeams.length ? ` and ${tags.tagTeams.join(', ')}` : ''}${snippet}` });
+    const team = [t.ownerId, t.reporterId, ...(t.assignees || []).map((a) => a.userId)].filter((x) => x && !tagged.has(x) && reads(x));
     await notifyPeople(team, req.user, t, { reason: 'update', text: `posted an update${snippet}` });
     res.status(201).json({ entry, notified: sent });
+  }));
+
+  // The person in charge (or a manager) asks team members for a status update. Each person is told
+  // which of their tasks are still open; it is written in the timeline (only for that department, if one).
+  const lastPing = new Map();
+  router.post('/tickets/:id/ping', requireUser('tickets.view'), wrap(async (req, res) => {
+    const t = await loadTicket(req, res);
+    if (!t) return;
+    if (!canAssign(req.user, t)) return res.status(403).json({ error: 'Only the person in charge, HR, a lead or a founder can ping the team' });
+    const b = req.body || {};
+    const team = (t.assignees || []).filter((a) => a.userId !== req.user._id);
+    const dept = b.department ? await department(b.department) : '';
+    const taskIds = ids(b.taskIds, 50);
+    const allTasks = await taskList(t._id);
+    const open = allTasks.filter((k) => !FINISHED_TASK.includes(k.status));
+    let to = new Set(ids(b.userIds, 20).filter((x) => team.some((a) => a.userId === x)));
+    if (dept) team.filter((a) => deptKey(a.department) === deptKey(dept)).forEach((a) => to.add(a.userId));
+    if (taskIds.length) allTasks.filter((k) => taskIds.includes(k._id) && k.assigneeId && k.assigneeId !== req.user._id).forEach((k) => to.add(k.assigneeId));
+    if (!to.size && !dept && !taskIds.length && !ids(b.userIds).length) {
+      // Nobody named: everyone on the team who still has an open task.
+      open.filter((k) => k.assigneeId && k.assigneeId !== req.user._id).forEach((k) => to.add(k.assigneeId));
+    }
+    const now = Date.now();
+    to = [...to].filter((x) => now - (lastPing.get(`${t._id}:${x}`) || 0) > PING_GAP_MS);
+    if (!to.length) return res.status(400).json({ error: 'Nobody to ping (nobody picked, nobody with an open task, or they were pinged in the last 2 minutes)' });
+    const text = str(b.text, 500);
+    const people = await peopleById(to);
+    let sent = 0;
+    for (const x of to) {
+      const theirs = open.filter((k) => k.assigneeId === x && (!taskIds.length || taskIds.includes(k._id)) && (!dept || deptKey(k.department) === deptKey(dept)));
+      const list = theirs.slice(0, 3).map((k) => `“${k.text.slice(0, 60)}” (${TASK_STATUS_LABELS[k.status].toLowerCase()})`).join(', ');
+      sent += await notifyPeople([x], req.user, t, { reason: 'ping', text: `asks for a status update${list ? ` on ${list}${theirs.length > 3 ? ` and ${theirs.length - 3} more` : ''}` : ''}${text ? `: “${text.slice(0, 160)}”` : ''}` });
+      lastPing.set(`${t._id}:${x}`, now);
+    }
+    const names = to.map((x) => people.get(x)?.name).filter(Boolean);
+    await append(t, req.user, { kind: 'ping', department: dept, text: `Asked ${names.join(', ')} for a status update${text ? `: ${text}` : ''}` });
+    res.json({ ok: true, pinged: sent, names });
   }));
 
   router.post(['/tickets/:id/photos', '/project-events/:id/photos'], requireUser('tickets.view'), wrap(async (req, res) => {
@@ -717,7 +858,8 @@ function createTickets({ db, requireUser, live }) {
       const list = ids(b.ids, 200);
       if (b.ticketId || b.eventId) filter.eventId = str(b.ticketId || b.eventId, 60);
       else if (b.bugNumber) filter.bugNumber = str(b.bugNumber, 30).toUpperCase();
-      else if (!list.length) return res.status(400).json({ error: 'Send { ids: [...] }, { ticketId }, { bugNumber } or { all: true }' });
+      else if (b.claimId) filter.claimId = str(b.claimId, 60);
+      else if (!list.length) return res.status(400).json({ error: 'Send { ids: [...] }, { ticketId }, { bugNumber }, { claimId } or { all: true }' });
       else filter._id = { $in: list };
     }
     const r = await inbox.updateMany(filter, { $set: { readAt: new Date() } });

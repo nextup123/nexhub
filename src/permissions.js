@@ -51,6 +51,12 @@ const PERMISSIONS = {
   'leave.approve_team': ['lead'],            // their own team
   'leave.approve_all': ['founder', 'hr'],
   'holidays.manage': ['founder', 'hr'],
+  'hr.policy': ['founder', 'hr'],            // (since 1.17) leave types and rules, comp off, work week, reimbursement settings
+  // reimbursements (since 1.17): everyone fills their own expense claims; HR approves, rejects and pays;
+  // a lead sees (and prints) the claims of their own team
+  'reimburse.self': ALL,
+  'reimburse.team': ['lead'],
+  'reimburse.manage': ['founder', 'hr'],
   'calendar.view': ALL,
   'calendar.manage': ['founder', 'hr', 'lead'],
   // production

@@ -214,7 +214,7 @@ Days without a record are worked out when shown: week off, holiday, on leave or 
 
 ### leave_requests
 
-`userId`, `type` (`casual` \| `sick` \| `earned` \| `unpaid`), `from`, `to`, `halfDay`, `days`
+`userId`, `type` (a key of HR's policy: `casual` \| `sick` (medical) \| `comp_off` \| `earned` \| `unpaid` \| any type HR added), `typeLabel` (1.17), `from`, `to`, `halfDay`, `halfOf` (`first` \| `second`, 1.17), `days`
 (working days, without week offs and holidays), `reason`, `status` (`pending` \| `approved` \|
 `rejected` \| `cancelled`), `decidedBy`, `decidedAt`, `comment`, `createdAt`, `updatedAt`.
 
@@ -433,3 +433,43 @@ Append-only timeline, one document per entry: `eventId` (the ticket's id), `proj
 
 `userId`, `kind` (`event`), `reason` (`tagged` \| `assigned` \| `update` \| `status`), `eventId`, `projectId`, `ref`, `title`,
 `body`, `projectName`, `by`, `createdAt`, `readAt`, `expiresAt` (TTL index: removed 120 days after).
+
+## 1.17
+
+### tickets / ticket_tasks / event_log additions
+
+`tickets.assignees[].department` (the person's department on this ticket; '' = none). `ticket_tasks.department`
+('' = General: everyone on the ticket sees it). `event_log.department` (a task update, ping or update for one
+department only), `event_log.kind` adds `ping`, `event_log.private` (reserved). `tickets.lastLog.department`.
+Notifications `reason` adds `ping`; `kind: 'reimbursement'` with `claimId`.
+
+### hr_settings
+
+One document `_id: 'policy'`: `leaveTypes [{key, label, short, mode (monthly_carry | monthly | yearly | earned | unlimited),
+perMonth, perYear, halfDay, active, paid}]`, `compOff {enabled, weeklyOff, holidays, expiryDays}`, `workDays [0-6]`,
+`officeStart`, `lateAfterMin`, `halfDayHours`, `reimbursement {bikeRatePerKm, submitWithinDays, categories}`, `notes`,
+`version`, `updatedAt`, `updatedBy`, `updatedById`. Missing: the standard policy (src/hrPolicy.js) applies.
+
+### hr_policy_history
+
+`version`, `policy` (the whole earlier policy), `replacedAt`, `replacedBy`, `replacedById`.
+
+### comp_offs
+
+`_id` `<userId>:<date>`, `userId`, `date`, `days` (1 or 0.5), `source` (`attendance` = automatic, `hr` = added by hand),
+`reason`, `by`, `createdAt`, `updatedAt`.
+
+### reimbursements
+
+`ref` (`RMB-n` once sent, null for a draft never sent), `userId`, `userName`, `team`, `ownerTop`, `status`
+(`draft` | `submitted` | `approved` | `rejected` | `partly_paid` | `paid`), `employee {name, employeeId, designation,
+department, reportingManager, contact}`, `claimFrom`, `claimTo`, `purpose`, `expenses [{id, date, description, category,
+amount, billNo}]`, `bikeTrips [{id, date, from, to, purpose, km, rate, amount}]`, `bikeRate`, `advance`,
+`documents [{key, label, attached, pages}]`, `otherDocument`, `declaration`, `files [{id, name, type, size, at, by}]`,
+`totals {expenses (A), km, bike (B), advance (C), net}`, `submittedAt`, `submitCount`, `late`, `decision {decision,
+reason, by, byId, byTitle, at}`, `approvedAmount`, `paymentMode`, `payments [{id, amount, date, mode, reference, note,
+by, byId, at}]`, `reimbursed`, `due`, `history [{at, byId, by, action, note}]`, `createdAt`, `updatedAt`.
+
+### reimbursement_files
+
+`_id` (= the file id), `claimId`, `name`, `type` (JPEG, PNG, WebP or PDF; checked against the bytes), `size`, `data` (base64).

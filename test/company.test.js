@@ -180,6 +180,12 @@ test('check in and out once a day; leads see their team, HR sees everyone', asyn
 // ── Leave ─────────────────────────────────────────────────────
 test('leave: working days are counted, the team lead approves, balances update', async () => {
   const { emp, lead, other, hr, founder, as } = await company();
+  // 1.17: the numbers are HR's policy. This test uses yearly allowances (the 1.16 rules).
+  const yearly = await as(hr)('PUT', '/hr/policy', { leaveTypes: [
+    { key: 'casual', label: 'Casual leave', mode: 'yearly', perYear: 12 }, { key: 'sick', label: 'Sick leave', mode: 'yearly', perYear: 7 },
+    { key: 'earned', label: 'Earned leave', mode: 'yearly', perYear: 15 }, { key: 'comp_off', label: 'Comp off', mode: 'earned' }, { key: 'unpaid', label: 'Unpaid leave', mode: 'unlimited' },
+  ] });
+  assert.strictEqual(yearly.status, 200, JSON.stringify(yearly.body));
   const mon = monday(2);
   const sat = D.addDays(mon, 5);
   const sun = D.addDays(mon, 6);

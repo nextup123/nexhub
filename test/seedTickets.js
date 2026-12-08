@@ -68,6 +68,8 @@ async function seedTickets(base, photoDir = process.env.SEED_PHOTOS, password = 
     const ct = (await anil('POST', `/tickets/${e2._id}/tasks`, { texts: ['Grout and level the robot base', 'Mount fence and light curtain', 'Teach bracket A program', 'Teach bracket B program', 'Customer sign-off'] })).tasks;
     await anil('PATCH', `/tickets/${e2._id}/tasks/${ct[0]._id}`, { status: 'done' });
     await anil('PATCH', `/tickets/${e2._id}/tasks/${ct[1]._id}`, { status: 'done' });
+    // 1.17: members move only the tasks given to them (or open tasks of their department).
+    for (const k of [ct[2], ct[3]]) await anil('PATCH', `/tickets/${e2._id}/tasks/${k._id}`, { assigneeId: id('arjun') });
     await arjun('PATCH', `/tickets/${e2._id}/tasks/${ct[2]._id}`, { status: 'done' });
     await arjun('PATCH', `/tickets/${e2._id}/tasks/${ct[3]._id}`, { status: 'in_progress' });
     const p2 = await photo(sanjay, e2._id, 2);

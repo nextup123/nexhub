@@ -52,7 +52,7 @@ Everything else has a sensible default and can be left out. Set one only if you 
 | `COMPANY_TZ` | `Asia/Kolkata` | dates and attendance |
 | `WORK_DAYS` | `1,2,3,4,5,6` | 0 = Sunday … 6 = Saturday |
 | `OFFICE_START`, `LATE_AFTER_MIN`, `HALF_DAY_HOURS` | `09:30`, `15`, `4.5` | attendance rules |
-| `LEAVE_CASUAL`, `LEAVE_SICK`, `LEAVE_EARNED` | `12`, `7`, `15` | leave days per year |
+| `LEAVE_CASUAL`, `LEAVE_SICK`, `LEAVE_EARNED` | (unused since 1.17) | leave rules are HR's policy on the dashboard (Leave → HR policy) |
 | `CONTACT_ORIGINS` | any site | only these sites may send the contact form, e.g. `https://nextuprobotics.com` |
 | `CONTACT_BURST`, `CONTACT_DAILY`, `CONTACT_PER_EMAIL_DAILY` | `3`, `10`, `5` | contact form limits |
 | `TRUST_PROXY` | `1` | proxies in front of the server (right for Render) |
@@ -453,8 +453,8 @@ Every change is kept in the unit's history.
   `OFFICE_START` + `LATE_AFTER_MIN` it counts as late; under `HALF_DAY_HOURS` it is a half day.
   HR and founders can correct any day.
 - **Month grid** per person: present, half day, absent, on leave, holiday, week off.
-- **Leave**: casual, sick, earned and unpaid, with yearly allowances (`LEAVE_CASUAL`, `LEAVE_SICK`,
-  `LEAVE_EARNED`). Days are counted without week offs and holidays; overlapping requests and going
+- **Leave**: the types and their rules are HR's policy since 1.17 (see Release 1.17 below; before 1.17:
+  yearly allowances from `LEAVE_CASUAL`, `LEAVE_SICK`, `LEAVE_EARNED`). Days are counted without week offs and holidays; overlapping requests and going
   over the balance are refused. Leads approve their team, HR and founders approve anyone.
 - **Holidays** (HR, founders) and **events** (leads too) show on the company calendar with approved
   leave and robot dates.
@@ -660,3 +660,65 @@ appVersion, model}` and `DELETE /push/devices {token}` (the app), `GET /push/sta
 founders also see problems and counts), `POST /push/test` (to your own phones). Signing out on a
 phone removes it. A phone Google says is gone is removed on the next send. If the setup is wrong,
 `/push/status` and the log (`[push] …`) say what is wrong.
+
+## Release 1.17: ticket privacy by department, HR policy, reimbursements
+
+### Tickets: the person in charge, departments, pings (`src/tickets.js`)
+
+- **The person in charge has temporary powers on that one ticket**, until it is closed: builds the team,
+  puts each member in a department (Software, Electrical, Mechanical, Hardware… plus every team name in
+  the hub, or a new one typed in), builds and changes the task list, moves any task, approves, sets the
+  ticket's status, and pings people. After closing, only founders, HR and leads can reopen it.
+- **Tasks belong to a department** (or none: "General"). A team member sees the tasks of their own
+  department, the general ones and the ones given to them; the timeline hides the other departments'
+  task updates, and so does the ticket list's "last update" line. The person in charge, whoever raised the
+  ticket, founders, HR and leads see everything. The API filters this; it is not only hidden on screen.
+- **Members move only their own tasks** (given to them), or take an open task of their department (it
+  becomes theirs). A team member may mark the ticket *Waiting approval*; every other status is for the
+  person in charge and the managers.
+- **Pings**: `POST /tickets/:id/ping { department? | userIds? | taskIds?, text? }` asks for a status update;
+  each person is told which of their tasks are open, by notification and push. At most once per person per
+  ticket every 2 minutes. Written in the timeline (only for that department, if one was picked).
+- **Department-only updates**: `POST /tickets/:id/log { …, department }` (its members and the runners see it).
+- Assign: `add` takes ids or `{ userId, department }`; `departments: { userId: 'Electrical' }` moves people.
+  Tasks: `department` on create and patch. Giving a task to someone not on the team adds them.
+
+### HR policy (`src/hrPolicy.js`)
+
+Nothing about leave is written in the code any more. **Leave → HR policy** (HR, founders, super user;
+everyone else reads it) sets: leave types (name, short name, how they are given, days, half days on/off,
+switched on/off, new types), comp off, the work week, office start / late after / half-day hours, holidays,
+the reimbursement bike rate, expense categories, and a note for everyone. Every save keeps the previous
+version (`GET /hr/policy/history`). The standard policy, Nextup's rules in December 2026:
+
+| Type | Rule |
+|---|---|
+| Casual leave (CL) | 1 a month; unused days carry forward month to month until December, then lapse |
+| Medical leave (ML) | 1 a month; not carried forward; one full day or two half days (morning / afternoon) |
+| Comp off (CO) | earned by working on a Sunday or a company holiday; credited automatically at check-in (half if under the half-day hours) |
+| Unpaid leave | no limit |
+| Earned leave | switched off (15 a year if switched on) |
+
+A request is checked month by month (casual leave in March may use what built up in Jan–Mar; a January
+day that would leave March short is refused). People who joined this year start in the month they joined.
+HR adds or removes comp offs on the Leave page (`POST/DELETE /leave/comp-offs`); clearing or changing a day
+in attendance takes an automatic comp off back. The environment settings `LEAVE_CASUAL`, `LEAVE_SICK`,
+`LEAVE_EARNED` are no longer used; `WORK_DAYS`, `OFFICE_START`, `LATE_AFTER_MIN`, `HALF_DAY_HOURS` are only
+the starting values until HR saves the policy.
+
+### Reimbursements (`src/reimbursements.js`)
+
+Laid out like Nextup's "Expense Reimbursement Form": employee details, expenses (A), travel by bike
+(B = kms × the company rate, never typed by the person), advance (C), net claimed (A + B − C), supporting
+documents, declaration. Drafts save as you type and can be finished later. **Send to HR** checks the form,
+gives it a number (RMB-n) and keeps the date and time sent. HR approves (the amount may be less than
+claimed, with a reason) or rejects (a reason is required); a rejected claim can be fixed and sent again
+(same number). Approved claims print as the filled-in form (PDF, `GET /reimbursements/:id/form.pdf`) for the
+person, their lead and HR. HR records payments (cash, bank, payroll, with reference) until it is paid;
+every claim shows claimed, approved, reimbursed and still due. Bill photos or PDFs (up to 10, 1.5 MB each)
+can be attached. HR does not decide their own claim (a founder does). Every step is in the claim's history.
+Permissions: `reimburse.self` everyone, `reimburse.team` leads (their team's sent claims), `reimburse.manage`
+founders and HR. Downloads (PDF, bills) need a signed-in user who may see the claim.
+
+New collections: `hr_settings`, `hr_policy_history`, `comp_offs`, `reimbursements`, `reimbursement_files`.
+Tested on the in-memory fake database only (79 tests), never against a real MongoDB.

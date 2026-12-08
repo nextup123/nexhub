@@ -11,6 +11,8 @@ const defaultConfig = require('./config');
 const { createContactRoutes } = require('./contact');
 const { createAuth } = require('./auth');
 const { createHr } = require('./hr');
+const { createPolicy } = require('./hrPolicy');
+const { createReimbursements } = require('./reimbursements');
 const { createProduction } = require('./production');
 const { createProjects, migrateClients } = require('./projects');
 const { createImporter, importRoutes } = require('./importer');
@@ -36,7 +38,7 @@ const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).cat
 const PUBLIC_BUG_FIELDS = { _id: 0, number: 1, title: 1, status: 1, fixedInVersion: 1, clientReportId: 1, createdAt: 1, updatedAt: 1 };
 
 // Answers that are never cached: time-sensitive, not JSON, or already cheap.
-const NO_CACHE = [/^\/stream$/, /^\/sync$/, /^\/push\//, /^\/notifications\//, /^\/health$/, /^\/auth\/me$/, /^\/attendance\/today/, /^\/contact-submissions\/export\.csv$/, /^\/inventory\/(export\.(xlsx|pdf)|template\.csv)$/, /^\/assets\/labels\.pdf$/, /^\/projects\/[^/]+\/assets\/export\.xlsx$/, /^\/attachments\//, /^\/(event|ticket)-photos\//];
+const NO_CACHE = [/^\/stream$/, /^\/sync$/, /^\/push\//, /^\/notifications\//, /^\/health$/, /^\/auth\/me$/, /^\/attendance\/today/, /^\/contact-submissions\/export\.csv$/, /^\/inventory\/(export\.(xlsx|pdf)|template\.csv)$/, /^\/assets\/labels\.pdf$/, /^\/projects\/[^/]+\/assets\/export\.xlsx$/, /^\/attachments\//, /^\/(event|ticket)-photos\//, /^\/reimbursements\/[^/]+\/(form\.pdf|files\/)/];
 // Bug reports, releases and machines: the robots write these often, so they have their own generation.
 const ROBOT_AREA = /^\/(apps|bugs|attachments)(\/|$)/;
 // Tickets (project events before 1.15), their tasks, timelines and photos, and each person's notifications:
@@ -520,8 +522,11 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
 
   // Company dashboard: accounts, HR, production, website enquiries.
   api.use(auth.router);
-  const hr = createHr({ db, config, requireUser: auth.requireUser, publicUser: auth.publicUser });
+  const policy = createPolicy({ db, config, requireUser: auth.requireUser });
+  api.use(policy.router);
+  const hr = createHr({ db, config, requireUser: auth.requireUser, publicUser: auth.publicUser, policy });
   api.use(hr.router);
+  api.use(createReimbursements({ db, config, requireUser: auth.requireUser, policy, live }).router);
   const productionHooks = {};
   const production = createProduction({ db, config, requireUser: auth.requireUser, hooks: productionHooks });
   api.use(production.router);
@@ -634,6 +639,9 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
     const pending = await db.collection('leave_requests').find({ status: 'pending', userId: { $in: people.map((p) => p._id) } }).toArray();
     const byId = new Map(people.map((p) => [p._id, p]));
     out.approvals = pending.filter((l) => byId.get(l.userId) && hr.canDecide(u, byId.get(l.userId))).length;
+    // Reimbursement claims waiting for HR (not your own), and your own drafts not sent yet.
+    if (can(u, 'reimburse.manage')) out.claimsWaiting = await db.collection('reimbursements').countDocuments({ status: 'submitted', userId: { $ne: u._id } });
+    if (can(u, 'reimburse.self')) out.claimDrafts = await db.collection('reimbursements').countDocuments({ status: 'draft', userId: u._id });
     res.json(out);
   }));
 

@@ -28,6 +28,11 @@ const M = require('./models');
  *   project_events       1.14 "project events", kept untouched as a backup; copied into tickets on start
  *   event_log            ticket timelines, append-only: one small document per update (eventId = the ticket)
  *   event_photos         photos on tickets (made small in the browser; base64 with a preview)
+ *   hr_settings          HR's policy (_id "policy"): leave types and rules, comp off, work week, reimbursement settings (1.17)
+ *   hr_policy_history    every earlier version of the policy, with who replaced it and when
+ *   comp_offs            comp off credits, one per person per day worked on a Sunday or holiday (_id "<userId>:<date>")
+ *   reimbursements       expense reimbursement claims (RMB-n once submitted): lines, bike trips, decision, payments
+ *   reimbursement_files  bills and receipts attached to a claim (base64)
  *   notifications        each person's inbox (tagged, assigned, updates); removed after 120 days
  */
 
@@ -114,7 +119,7 @@ const VALIDATORS = {
   leave_requests: {
     bsonType: 'object',
     required: ['_id', 'userId', 'type', 'from', 'to', 'status'],
-    properties: { type: { enum: ['casual', 'sick', 'earned', 'unpaid'] }, status: { enum: ['pending', 'approved', 'rejected', 'cancelled'] } },
+    properties: { type: { bsonType: 'string', pattern: '^[a-z0-9_]{1,30}$' }, status: { enum: ['pending', 'approved', 'rejected', 'cancelled'] } },
   },
   holidays: { bsonType: 'object', required: ['_id', 'date', 'name'], properties: { date: { bsonType: 'string' } } },
   events: { bsonType: 'object', required: ['_id', 'title', 'date'], properties: { date: { bsonType: 'string' } } },
@@ -209,6 +214,10 @@ const INDEXES = {
   event_log: [[{ eventId: 1, at: -1 }, {}], [{ projectId: 1 }, {}]],
   event_photos: [[{ eventId: 1 }, {}], [{ eventId: 1, clientPhotoId: 1 }, {}], [{ projectId: 1 }, {}]],
   notifications: [[{ userId: 1, createdAt: -1 }, {}], [{ userId: 1, readAt: 1 }, {}], [{ eventId: 1 }, {}], [{ bugNumber: 1 }, {}], [{ expiresAt: 1 }, { expireAfterSeconds: 0 }]],
+  comp_offs: [[{ userId: 1, date: 1 }, {}]],
+  hr_policy_history: [[{ replacedAt: -1 }, {}]],
+  reimbursements: [[{ ref: 1 }, { unique: true, partialFilterExpression: { ref: { $type: 'string' } } }], [{ userId: 1, updatedAt: -1 }, {}], [{ status: 1, submittedAt: -1 }, {}], [{ team: 1, status: 1 }, {}]],
+  reimbursement_files: [[{ claimId: 1 }, {}]],
   project_entries: [[{ projectId: 1, createdAt: -1 }, {}], [{ kind: 1, status: 1 }, {}], [{ kind: 1, date: 1 }, {}]],
 };
 

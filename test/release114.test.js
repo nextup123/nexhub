@@ -102,8 +102,9 @@ test('project events: who may assign, change status and delete', async () => {
   assert.strictEqual((await as(lead)('POST', `/project-events/${ev._id}/assign`, { remove: [intern.user._id] })).body.event.assignees.length, 1);
   assert.strictEqual((await as(site)('GET', '/notifications/inbox')).body.items[0].reason, 'assigned');
 
-  // An assignee may change the status, not the title; people not on it may not.
-  assert.strictEqual((await as(site)('PATCH', `/project-events/${ev._id}`, { status: 'in_progress' })).body.event.status, 'in_progress');
+  // 1.17: an assignee may only mark it waiting approval (the person in charge runs the status), not the title; people not on it may not.
+  assert.strictEqual((await as(site)('PATCH', `/project-events/${ev._id}`, { status: 'in_progress' })).status, 403);
+  assert.strictEqual((await as(site)('PATCH', `/project-events/${ev._id}`, { status: 'waiting_approval' })).body.event.status, 'waiting_approval');
   assert.strictEqual((await as(site)('PATCH', `/project-events/${ev._id}`, { title: 'Something else' })).status, 403);
   assert.strictEqual((await as(store1)('PATCH', `/project-events/${ev._id}`, { status: 'closed' })).status, 403);
   const done = await as(lead)('PATCH', `/project-events/${ev._id}`, { status: 'resolved', note: 'TCP within 0.2 mm' });
