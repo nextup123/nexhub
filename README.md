@@ -463,18 +463,19 @@ Dates are kept in the company time zone (`COMPANY_TZ`, Asia/Kolkata), and the da
 
 ### Calling it from the dashboard (CORS)
 
-Browsers may call this API from any address, including the dashboard on `http://localhost:5174`.
-That is safe because signing in gives a token that the dashboard sends in the `Authorization` header;
-there are no cookies, so another website cannot use someone's session. Only the website contact form
-can be limited to your site, with `CONTACT_ORIGINS`.
+Since 1.18 browsers may call the API only from your own computer or office network (`localhost`,
+`127.0.0.1`, `192.168.x.x`, `10.x.x.x`), the Android app, the website (for the contact form) and any
+site listed in `CORS_ORIGINS`. `CORS_ORIGINS=*` opens it to every site as before. Signing in gives a
+token sent in the `Authorization` header, never a cookie, so this is a second wall, not the only one.
 
-### The apps and robots keep working
+### The apps and robots
 
-Bug reports, release notes and update records are still sent by the robots, the EtherCAT tool, the
-mobile app and the GitHub Action without signing in, as before. In the dashboard, roles apply.
-Set `LOCK_BUG_ROUTES=true` once the mobile app signs in: then reading bug reports and machines needs
-an account, and publishing releases needs an account or `RELEASE_TOKEN` (for the GitHub Action, as
-`Authorization: Bearer <RELEASE_TOKEN>`). What the robots themselves send is never locked.
+Since 1.18 the maintainer routes are locked by default (`LOCK_BUG_ROUTES` is on unless set to `false`):
+reading bug reports, machines and update records, changing or commenting on bugs, opening bug pictures,
+and publishing release notes need a hub account. The release script / GitHub Action publishes with
+`Authorization: Bearer <RELEASE_TOKEN>` (set `RELEASE_TOKEN` on Render and as a GitHub secret).
+What the robots themselves send (bug reports and their pictures, heartbeats, update records, a machine's
+own bug list) stays open, unless you set `ROBOT_KEY`: then they must send it as `X-Robot-Key`.
 
 ## Website enquiries
 
@@ -722,3 +723,29 @@ founders and HR. Downloads (PDF, bills) need a signed-in user who may see the cl
 
 New collections: `hr_settings`, `hr_policy_history`, `comp_offs`, `reimbursements`, `reimbursement_files`.
 Tested on the in-memory fake database only (79 tests), never against a real MongoDB.
+
+## Release 1.18: security hardening
+
+Most of it lives in `src/security.js`. What changes for you:
+
+- **Locked by default.** The inventory needs a hub login (`INVENTORY_OPEN` is off unless set to `true`;
+  delete the old `INVENTORY_OPEN=true` on Render). Bug, release and machine admin routes need a login
+  (`LOCK_BUG_ROUTES` is on unless set to `false`); the release script sends `RELEASE_TOKEN`. Robots still
+  report bugs, pictures, heartbeats and update records without a login, unless `ROBOT_KEY` is set (then they
+  send it as `X-Robot-Key`).
+- **Ticket photos and bug pictures** need a sign-in. A photo opens only for someone who can see the ticket
+  entry it is on (department-private entries keep their photos private). The dashboard loads photos with
+  its token; old app versions no longer show them.
+- **Security headers** on every answer, no `X-Powered-By`; **CORS** limited to your computer / office network,
+  the Android app, the website form and `CORS_ORIGINS` (`*` = any site).
+- **No MongoDB operators**: a body or query key starting with `$` (or `__proto__`) is refused with 400.
+- **General rate limit**: `RATE_USER_5MIN` (3000) per signed-in person, `RATE_IP_5MIN` (1500) per address.
+- **Security log** (`security_log`, kept 180 days, addresses only as a short salted hash, never passwords):
+  sign-ins, wrong passwords, lock-outs, sign-outs, password changes and resets, people added, changed and
+  deleted, lead powers, wrong setup key, refused requests, rate-limit hits. `GET /security/log` for founders,
+  HR and the super user (Settings → Security in the dashboard).
+- `POST /auth/logout-all { keepThis }` signs a person out everywhere (and stops push to those phones).
+  Password resets and deletes also remove push registrations.
+- `/api/v1/health` no longer shows the database name or connection errors (see the Render logs).
+
+Tests: `test/security.test.js`. Tested on the in-memory fake database only, never against a real MongoDB.

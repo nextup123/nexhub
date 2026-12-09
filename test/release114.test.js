@@ -50,7 +50,9 @@ test('project events: raise, tag a department with a photo, everyone tagged is n
   assert.strictEqual(photo.status, 201);
   const again = await as(site)('POST', `/project-events/${ev._id}/photos`, { name: 'sensor.jpg', type: 'image/jpeg', data: JPEG, clientPhotoId: 'p1' });
   assert.strictEqual(again.body.duplicate, true, 'the same photo sent twice (weak network) is stored once');
-  const img = await fetch(`${hub.base}/event-photos/${photo.body.photo.id}?size=thumb`);
+  // Since 1.18 a photo needs a sign-in (before, the link alone was enough).
+  assert.strictEqual((await fetch(`${hub.base}/event-photos/${photo.body.photo.id}?size=thumb`)).status, 401);
+  const img = await fetch(`${hub.base}/event-photos/${photo.body.photo.id}?size=thumb`, { headers: { Authorization: `Bearer ${site.token}` } });
   assert.strictEqual(img.headers.get('content-type'), 'image/jpeg');
   const upd = await as(site)('POST', `/project-events/${ev._id}/log`, { text: 'Need this sensor (IFM IG5594), please send 2', photoIds: [photo.body.photo.id], tagUserIds: [store1.user._id], tagTeams: ['purchase'] });
   assert.strictEqual(upd.status, 201, JSON.stringify(upd.body));

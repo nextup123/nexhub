@@ -22,6 +22,7 @@ const { createTickets, migrateTickets } = require('./tickets');
 const { can, isTop, ROLES, ROLE_LABELS } = require('./permissions');
 const { createSync } = require('./sync');
 const { createPush } = require('./push');
+const { securityHeaders, corsOptions, rejectOperators, generalLimit, createSecurityLog } = require('./security');
 
 const toInt = (v, fallback, max) => {
   const n = Number(v);
@@ -30,7 +31,13 @@ const toInt = (v, fallback, max) => {
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // No sign-in yet (keys come later). Who made a change is whatever name the caller gives:
 // the mobile app sends X-User-Name, release scripts send publishedBy.
-const who = (req, fallback = 'maintainer') => (req.user && req.user.name) || String(req.get('x-user-name') || req.body?.by || fallback).trim().slice(0, 80) || fallback;
+// Signed in: always their own name. Not signed in (open routes only): the name the caller gave, marked as such,
+// so a history line can never pass for a real person's action.
+const who = (req, fallback = 'maintainer') => {
+  if (req.user) return req.user.hidden ? 'Nextup' : req.user.name;
+  const given = String(req.get('x-user-name') || req.body?.by || '').trim().slice(0, 60);
+  return given ? `${given} (not signed in)` : fallback;
+};
 
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
@@ -38,7 +45,7 @@ const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).cat
 const PUBLIC_BUG_FIELDS = { _id: 0, number: 1, title: 1, status: 1, fixedInVersion: 1, clientReportId: 1, createdAt: 1, updatedAt: 1 };
 
 // Answers that are never cached: time-sensitive, not JSON, or already cheap.
-const NO_CACHE = [/^\/stream$/, /^\/sync$/, /^\/push\//, /^\/notifications\//, /^\/health$/, /^\/auth\/me$/, /^\/attendance\/today/, /^\/contact-submissions\/export\.csv$/, /^\/inventory\/(export\.(xlsx|pdf)|template\.csv)$/, /^\/assets\/labels\.pdf$/, /^\/projects\/[^/]+\/assets\/export\.xlsx$/, /^\/attachments\//, /^\/(event|ticket)-photos\//, /^\/reimbursements\/[^/]+\/(form\.pdf|files\/)/];
+const NO_CACHE = [/^\/security\//, /^\/stream$/, /^\/sync$/, /^\/push\//, /^\/notifications\//, /^\/health$/, /^\/auth\/me$/, /^\/attendance\/today/, /^\/contact-submissions\/export\.csv$/, /^\/inventory\/(export\.(xlsx|pdf)|template\.csv)$/, /^\/assets\/labels\.pdf$/, /^\/projects\/[^/]+\/assets\/export\.xlsx$/, /^\/attachments\//, /^\/(event|ticket)-photos\//, /^\/reimbursements\/[^/]+\/(form\.pdf|files\/)/];
 // Bug reports, releases and machines: the robots write these often, so they have their own generation.
 const ROBOT_AREA = /^\/(apps|bugs|attachments)(\/|$)/;
 // Tickets (project events before 1.15), their tasks, timelines and photos, and each person's notifications:
@@ -48,6 +55,7 @@ const areaOf = (path) => (ROBOT_AREA.test(path) ? 'robot' : EVENTS_AREA.test(pat
 
 // Changes that do not tell the open dashboards to reload: sign-ins, and the robots' heartbeats.
 const VERSION = require('../package.json').version;
+const EXPOSED_HEADERS = ['Retry-After', 'RateLimit-Limit', 'RateLimit-Remaining', 'RateLimit-Reset', 'Content-Disposition', 'ETag'];
 const QUIET = [/^\/auth\/(login|logout)$/, /^\/apps\/[^/]+\/machines\/heartbeat$/, /^\/push\//];
 
 function createApp({ db, config = defaultConfig, cache = createCache(), live = createLive(), notifier = null }) {
@@ -61,12 +69,16 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   const attachments = db.collection('attachments');
 
   const app = express();
+  app.disable('x-powered-by');
   // Behind Render's proxy: read the visitor's address from X-Forwarded-For (rate limits need it).
   app.set('trust proxy', config.TRUST_PROXY);
-  app.use(cors({ exposedHeaders: ['Retry-After', 'RateLimit-Limit', 'RateLimit-Remaining', 'RateLimit-Reset', 'Content-Disposition', 'ETag'], maxAge: 86400 }));
+  app.use(securityHeaders);
+  app.use(cors(corsOptions(config, EXPOSED_HEADERS)));
   // Not the live stream: it must reach the dashboard as each event is written.
   app.use(compression({ filter: (req, res) => !/\/stream$/.test(req.path) && compression.filter(req, res) }));
   app.use(express.json({ limit: '2mb' }));
+  // Since 1.18: no MongoDB operators in a body or query, whatever a route forgets to check (src/security.js).
+  app.use(rejectOperators);
   // The phone app asks "has this page changed?" with X-If-None-Match (the ETag it saved). Browsers add
   // Cache-Control: no-cache to a request that sets If-None-Match itself, which would always answer in
   // full, so the app uses its own header and it becomes a normal If-None-Match here: unchanged -> 304.
@@ -77,7 +89,8 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   });
 
   const api = express.Router();
-  const auth = createAuth({ db, config, cache });
+  const secLog = createSecurityLog({ db, config });
+  const auth = createAuth({ db, config, cache, secLog });
   const sync = createSync({ db });
   const push = createPush({ db, config, live, auth });
 
@@ -101,7 +114,9 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
     next();
   });
 
+  api.use(secLog.attach);
   api.use(auth.loadUser);
+  api.use(generalLimit(config));
 
   // Cached GET answers: per person (after their own permission checks once passed) and per address.
   api.use(wrap(async (req, res, next) => {
@@ -141,6 +156,18 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
     if (perm === 'releases.publish' && config.RELEASE_TOKEN && token
       && crypto.timingSafeEqual(crypto.createHash('sha256').update(token).digest(), crypto.createHash('sha256').update(config.RELEASE_TOKEN).digest())) return next();
     return res.status(401).json({ error: 'Please sign in' });
+  };
+
+  // The robots' own routes (report a bug, add its pictures, heartbeat, update records, a machine's own bugs).
+  // ROBOT_KEY set on the server: they must send it as X-Robot-Key (the EtherCAT tool / robot software then
+  // needs the same key). Not set: open as before, so robots already in the field keep working.
+  const robotKey = (req, res, next) => {
+    if (!config.ROBOT_KEY || req.user) return next();
+    const given = String(req.get('x-robot-key') || '');
+    const h = (v) => crypto.createHash('sha256').update(v).digest();
+    if (given && crypto.timingSafeEqual(h(given), h(config.ROBOT_KEY))) return next();
+    req.securityEvent?.('robot_key_refused', { detail: `${req.method} ${req.path}` });
+    return res.status(401).json({ error: 'This route needs the robot key (X-Robot-Key)' });
   };
 
   api.get('/health', (req, res) => res.json({ ok: true, db: 'connected', time: new Date().toISOString() }));
@@ -228,7 +255,7 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
     return { seq: r.seq, number: `${appDoc.bugPrefix}-${r.seq}` };
   }
 
-  api.post('/apps/:appId/bugs', wrap(async (req, res) => {
+  api.post('/apps/:appId/bugs', robotKey, wrap(async (req, res) => {
     const { value, error } = M.normaliseBugReport(req.body, req.params.appId);
     if (error) return res.status(400).json({ error });
     // Offline machines resend until they get an answer: same clientReportId → same bug.
@@ -381,7 +408,7 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   api.post('/bugs/:number/comments', guard('bugs.comment'), wrap(async (req, res) => {
     const text = String(req.body?.text || '').trim().slice(0, 4000);
     if (!text) return res.status(400).json({ error: 'text is required' });
-    const comment = { author: String(req.body.author || who(req)).slice(0, 80), text, internal: req.body.internal !== false, at: new Date() };
+    const comment = { author: req.user ? who(req) : String(req.body.author || who(req)).slice(0, 80), text, internal: req.body.internal !== false, at: new Date() };
     const number = req.params.number.toUpperCase();
     const r = await bugs.updateOne({ number }, { $push: { comments: comment }, $set: { updatedAt: comment.at } });
     if (!r.matchedCount) return res.status(404).json({ error: 'Bug not found' });
@@ -398,7 +425,7 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   // Same clientAttachmentId again → the stored one is returned, nothing is added twice.
   const attachmentMeta = (a) => ({ id: a._id, name: a.name, type: a.type, size: a.size, url: `/api/v1/attachments/${a._id}`, createdAt: a.createdAt });
 
-  api.post(['/bugs/:number/attachments', '/apps/:appId/bugs/:number/attachments'], wrap(async (req, res) => {
+  api.post(['/bugs/:number/attachments', '/apps/:appId/bugs/:number/attachments'], robotKey, wrap(async (req, res) => {
     const number = req.params.number.toUpperCase();
     const bug = await bugs.findOne({ number }, { projection: { _id: 1, appId: 1, attachments: 1 } });
     if (!bug) return res.status(404).json({ error: 'Bug not found' });
@@ -428,8 +455,8 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   }));
 
   // The image itself. The id is random and only appears on the bug, so the address works in an <img> tag.
-  api.get('/attachments/:id', wrap(async (req, res) => {
-    const a = await attachments.findOne({ _id: req.params.id });
+  api.get('/attachments/:id', guard('bugs.view'), wrap(async (req, res) => {
+    const a = await attachments.findOne({ _id: String(req.params.id) });
     if (!a) return res.status(404).json({ error: 'Image not found' });
     res.set('Content-Type', a.type);
     res.set('Content-Disposition', `inline; filename="${a.name.replace(/"/g, '')}"`);
@@ -438,7 +465,7 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   }));
 
   // A machine checks on the reports it sent (status, fixed in which version).
-  api.get('/apps/:appId/machines/:machineId/bugs', wrap(async (req, res) => {
+  api.get('/apps/:appId/machines/:machineId/bugs', robotKey, wrap(async (req, res) => {
     const list = await bugs.find({ appId: req.params.appId, 'machine.machineId': req.params.machineId }, { projection: PUBLIC_BUG_FIELDS })
       .sort({ createdAt: -1 }).limit(200).toArray();
     // Comments marked as not internal are the maintainer's answer to the vendor.
@@ -454,7 +481,7 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
     await machines.updateOne({ _id: machineId }, { $set: set, $setOnInsert: { firstSeenAt: now } }, { upsert: true });
   }
 
-  api.post('/apps/:appId/machines/heartbeat', wrap(async (req, res) => {
+  api.post('/apps/:appId/machines/heartbeat', robotKey, wrap(async (req, res) => {
     const { value, error } = M.normaliseHeartbeat(req.body, req.params.appId);
     if (error) return res.status(400).json({ error });
     await touchMachine(value);
@@ -466,7 +493,7 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   }));
 
   // ── Update records ──────────────────────────────────────────
-  api.post('/apps/:appId/update-events', wrap(async (req, res) => {
+  api.post('/apps/:appId/update-events', robotKey, wrap(async (req, res) => {
     const { value, error } = M.normaliseUpdateEvent(req.body, req.params.appId);
     if (error) return res.status(400).json({ error });
     const existing = await updateEvents.findOne({ clientEventId: value.clientEventId });
@@ -605,6 +632,10 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
 
   // ── Telegram alerts (founders and the super user) ───────────
   const topOnly = (req, res, next) => (isTop(req.user) ? next() : res.status(403).json({ error: 'Only a founder can do this' }));
+  // Security log (since 1.18): sign-ins, failed tries, lock-outs, password and role changes, deletes, refused requests.
+  api.get('/security/log', auth.requireUser(), topOnly, wrap(async (req, res) => {
+    res.json({ events: await secLog.list({ limit: req.query.limit, type: req.query.type }) });
+  }));
   api.get('/notifications/telegram', auth.requireUser(), topOnly, (req, res) => res.json(notifier.telegramStatus()));
   api.get('/notifications/telegram/chats', auth.requireUser(), topOnly, wrap(async (req, res) => {
     try { res.json({ chats: await notifier.recentChats() }); }
@@ -680,8 +711,9 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   });
   // Run once at start: creates, updates or switches off the hidden super user (see auth.js).
   app.locals.ensureSuperuser = auth.ensureSuperuser;
+  app.locals.securityLog = secLog;
   // Run once at start, before the super user: brings data from older versions up to date.
-  app.locals.migrate = async (log = console) => { await sync.load(); await migrateClients(db, log); await migrateInventory(db, log); await migrateTickets(db, log); if (cache.enabled) await cache.bumpAll(); };
+  app.locals.migrate = async (log = console) => { await secLog.setupIndexes(); await sync.load(); await migrateClients(db, log); await migrateInventory(db, log); await migrateTickets(db, log); if (cache.enabled) await cache.bumpAll(); };
   app.locals.cache = cache;
   app.locals.sync = sync;
   app.locals.push = push;

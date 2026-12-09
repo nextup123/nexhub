@@ -14,7 +14,8 @@ let server;
 test.before(async () => {
   const db = createFakeDb();
   await setup(db);
-  const app = createApp({ db });
+  // These tests cover the open (pre-1.18) mode of the maintainer routes: LOCK_BUG_ROUTES=false.
+  const app = createApp({ db, config: { ...require('../src/config'), LOCK_BUG_ROUTES: false } });
   await new Promise((r) => { server = app.listen(0, '127.0.0.1', r); });
   base = `http://127.0.0.1:${server.address().port}/api/v1`;
 });
@@ -74,7 +75,7 @@ test('maintainer triages a bug and a published release closes it', async () => {
   const p = await call('PATCH', '/bugs/ect-1', { status: 'in_progress', assignee: 'dhirendra', priority: 'high', note: 'Looking at it' });
   assert.strictEqual(p.body.bug.status, 'in_progress');
   assert.strictEqual(p.body.bug.statusHistory.length, 2);
-  assert.strictEqual(p.body.bug.statusHistory[1].by, 'dhirendra');
+  assert.strictEqual(p.body.bug.statusHistory[1].by, 'dhirendra (not signed in)'); // since 1.18 a name given without signing in is marked
   assert.strictEqual((await call('PATCH', '/bugs/ECT-1', { status: 'bogus' })).status, 400);
   await call('POST', '/bugs/ECT-1/comments', { text: 'Fixed the step timeout', internal: false });
 

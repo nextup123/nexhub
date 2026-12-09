@@ -6,13 +6,14 @@ const config = require('./config');
 const { connect, setup } = require('./db');
 const { createApp } = require('./app');
 const { createCache } = require('./cache');
+const { securityHeaders, corsOptions } = require('./security');
 
 // The web server starts straight away, so Render's health check passes and
 // /api/v1/health can say what is wrong while the database is not reachable.
 // The API itself answers 503 until MongoDB is connected; connecting is retried.
 // What this server can do, so the tool and the app can tell an older server apart.
 const VERSION = require('../package.json').version;
-const FEATURES = ['pictures', 'contact', 'accounts', 'hr', 'production', 'projects', 'cache', 'live', 'alerts', 'clients', 'equipment', 'software', 'import', 'inventory', 'assets', 'tickets', 'sync', 'push'];
+const FEATURES = ['pictures', 'contact', 'accounts', 'hr', 'production', 'projects', 'cache', 'live', 'alerts', 'clients', 'equipment', 'software', 'import', 'inventory', 'assets', 'tickets', 'sync', 'push', 'security'];
 const cache = createCache({ url: config.REDIS_URL, ttl: config.CACHE_TTL });
 if (!config.REDIS_URL) console.log('[HUB] REDIS_URL is not set: no cache, MongoDB answers every request.');
 const state = { db: 'connecting', error: '', since: new Date().toISOString(), attempts: 0 };
@@ -20,19 +21,21 @@ let api = null;
 let client = null;
 
 const outer = express();
+outer.disable('x-powered-by');
 outer.set('trust proxy', config.TRUST_PROXY);
-// Any site may call the API from a browser: the company dashboard runs on your own computer
-// (http://localhost:5174) and signs in with a token sent in the Authorization header, never a
-// cookie, so another site cannot borrow a session. The website form has its own CONTACT_ORIGINS.
-outer.use(cors({ exposedHeaders: ['Retry-After', 'RateLimit-Limit', 'RateLimit-Remaining', 'RateLimit-Reset', 'Content-Disposition', 'ETag'], maxAge: 86400 }));
+outer.use(securityHeaders);
+// Browsers: the dashboard on your computer or office network, the Android app, the website form, and
+// CORS_ORIGINS (src/security.js). Sign-in is a token in the Authorization header, never a cookie.
+outer.use(cors(corsOptions(config, ['Retry-After', 'RateLimit-Limit', 'RateLimit-Remaining', 'RateLimit-Reset', 'Content-Disposition', 'ETag'])));
 if (!config.SETUP_KEY && !config.ADMIN_KEY) console.warn('[HUB] SETUP_KEY is not set: the first founder account cannot be created until it is.');
 outer.get(['/', '/api/v1/health'], (req, res) => {
   // Always 200 so Render keeps the service up and the page can show what is wrong.
-  res.json({ ok: !!api, version: VERSION, features: FEATURES, db: state.db, cache: cache.status(), error: state.error || undefined, attempts: state.attempts, dbName: config.MONGO_DB, time: new Date().toISOString() });
+  // Public, so it says only whether things work. The reason for a failure is in the Render logs.
+  res.json({ ok: !!api, version: VERSION, features: FEATURES, db: state.db, cache: /connected$/.test(cache.status()) ? 'on' : (config.REDIS_URL ? 'not connected' : 'off'), time: new Date().toISOString() });
 });
 outer.use((req, res, next) => {
   if (api) return api(req, res, next);
-  res.status(503).json({ error: `The server is running but the database is not ready (${state.db}${state.error ? `: ${state.error}` : ''}).` });
+  res.status(503).json({ error: `The server is running but the database is not ready (${state.db}). See the Render logs.` });
 });
 
 const server = outer.listen(config.PORT, config.HOST, () => console.log(`[HUB] version ${VERSION} listening on http://${config.HOST}:${config.PORT}/api/v1`));

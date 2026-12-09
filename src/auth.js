@@ -124,7 +124,8 @@ const fromCache = (u) => {
   return u;
 };
 
-function createAuth({ db, config, cache = null }) {
+function createAuth({ db, config, cache = null, secLog = null }) {
+  const audit = (type, opts) => (secLog ? secLog.record(type, opts) : Promise.resolve());
   const users = db.collection('users');
   const sessions = db.collection('sessions');
   const router = express.Router();
@@ -173,6 +174,7 @@ function createAuth({ db, config, cache = null }) {
 
   // ── Sign-in ─────────────────────────────────────────────────
   const tries = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10 });
+  const lockedLogged = new Set();
 
   async function startSession(user, remember, req) {
     const token = crypto.randomBytes(32).toString('base64url');
@@ -233,7 +235,9 @@ function createAuth({ db, config, cache = null }) {
   const me = (u) => ({ user: publicUser(u, u), permissions: permissionsOf(u) });
 
   router.get('/auth/status', wrap(async (req, res) => {
-    res.json({ needsSetup: (await users.countDocuments(VISIBLE)) === 0, setupKeyConfigured: !!setupKey, company: config.COMPANY_NAME, tz: config.COMPANY_TZ });
+    const needsSetup = (await users.countDocuments(VISIBLE)) === 0;
+    // Whether a setup key exists only matters (and is only told) before the first founder exists.
+    res.json({ needsSetup, ...(needsSetup ? { setupKeyConfigured: !!setupKey } : {}), company: config.COMPANY_NAME, tz: config.COMPANY_TZ });
   }));
 
   router.post('/auth/setup', wrap(async (req, res) => {
@@ -242,7 +246,7 @@ function createAuth({ db, config, cache = null }) {
     if ((await users.countDocuments(VISIBLE)) > 0) return res.status(409).json({ error: 'Setup is already done. Sign in instead.' });
     if (!setupKey) return res.status(503).json({ error: 'Set SETUP_KEY (or ADMIN_KEY) on the server first, then use it here once.' });
     const given = sha256hex(str(req.body?.setupKey, 200));
-    if (!crypto.timingSafeEqual(Buffer.from(given), Buffer.from(sha256hex(setupKey)))) return res.status(401).json({ error: 'Wrong setup key' });
+    if (!crypto.timingSafeEqual(Buffer.from(given), Buffer.from(sha256hex(setupKey)))) { audit('setup_key_wrong', { req }); return res.status(401).json({ error: 'Wrong setup key' }); }
     const { value, error } = normaliseUser({ ...req.body, role: 'founder' });
     if (error) return res.status(400).json({ error });
     const pw = passwordProblem(req.body.password);
@@ -250,6 +254,7 @@ function createAuth({ db, config, cache = null }) {
     const now = new Date();
     const user = { _id: crypto.randomUUID(), ...value, team: value.team || 'Management', title: value.title || 'Founder', active: true, passwordHash: hashPassword(req.body.password), hr: {}, createdAt: now, updatedAt: now };
     await users.insertOne(user);
+    audit('setup_done', { req, user });
     res.status(201).json({ ...(await startSession(user, false, req)), ...me(user) });
   }));
 
@@ -259,21 +264,36 @@ function createAuth({ db, config, cache = null }) {
     const b = tries.hit(`email:${email}`);
     if (!a.ok || !b.ok) {
       res.set('Retry-After', String(Math.max(a.retryAfterSec, b.retryAfterSec)));
+      // One line per lock-out, not one per refused try.
+      if (!b.ok && b.remaining === 0 && !lockedLogged.has(email)) { lockedLogged.add(email); setTimeout(() => lockedLogged.delete(email), 15 * 60 * 1000).unref?.(); audit('login_locked', { req, email, detail: 'too many wrong passwords for this email' }); }
+      else if (!a.ok && !lockedLogged.has(`ip:${req.ip}`)) { lockedLogged.add(`ip:${req.ip}`); setTimeout(() => lockedLogged.delete(`ip:${req.ip}`), 15 * 60 * 1000).unref?.(); audit('login_locked', { req, email, detail: 'too many sign-in tries from one address' }); }
       return res.status(429).json({ error: 'Too many sign-in attempts. Wait a few minutes and try again.' });
     }
     const user = email ? await users.findOne({ email }) : null;
     const ok = verifyPassword(String(req.body?.password || ''), user ? user.passwordHash : DUMMY_HASH);
-    if (!user || !ok) return res.status(401).json({ error: 'Wrong email or password' });
-    if (user.active === false) return res.status(403).json({ error: 'This account is switched off. Ask HR.' });
+    if (!user || !ok) { audit('login_failed', { req, email, user: user && !user.hidden ? user : null, detail: user ? 'wrong password' : 'no such account' }); return res.status(401).json({ error: 'Wrong email or password' }); }
+    if (user.active === false) { audit('login_refused', { req, user, detail: user.deleted ? 'deleted account' : 'switched-off account' }); return res.status(403).json({ error: 'This account is switched off. Ask HR.' }); }
     tries.forgive(`ip:${req.ip}`); tries.forgive(`email:${email}`);
+    audit('login', { req, user, detail: req.body.remember === true ? 'kept signed in (30 days)' : '1 day' });
     res.json({ ...(await startSession(user, req.body.remember === true, req)), ...me(user) });
   }));
 
   router.post('/auth/logout', requireUser(), wrap(async (req, res) => {
     await sessions.deleteOne({ _id: req.sessionId });
+    audit('logout', { req });
     // That phone stops getting push notifications for this person at once (src/push.js).
     await db.collection('push_devices').deleteMany({ sessionId: req.sessionId }).catch(() => {});
     res.json({ ok: true });
+  }));
+
+  // Lost a phone? Sign out on every device (this one too, unless keepThis is true).
+  router.post('/auth/logout-all', requireUser(), wrap(async (req, res) => {
+    const keep = req.body?.keepThis === true;
+    const filter = keep ? { userId: req.user._id, _id: { $ne: req.sessionId } } : { userId: req.user._id };
+    const r = await sessions.deleteMany(filter);
+    await db.collection('push_devices').deleteMany(keep ? { userId: req.user._id, sessionId: { $ne: req.sessionId } } : { userId: req.user._id }).catch(() => {});
+    audit('logout_all', { req, detail: `${r.deletedCount || 0} session(s) ended${keep ? ', this one kept' : ''}` });
+    res.json({ ok: true, ended: r.deletedCount || 0 });
   }));
 
   router.get('/auth/me', requireUser(), (req, res) => res.json({ ...me(req.user), tz: config.COMPANY_TZ }));
@@ -289,12 +309,14 @@ function createAuth({ db, config, cache = null }) {
   router.post('/auth/password', requireUser(), wrap(async (req, res) => {
     if (req.user.hidden) return res.status(400).json({ error: 'This password is set by SUPERUSER_PASSWORD on the server. Change it there.' });
     const stored = await users.findOne({ _id: req.user._id }, { projection: { passwordHash: 1 } });
-    if (!verifyPassword(String(req.body?.current || ''), stored && stored.passwordHash)) return res.status(400).json({ error: 'Your current password is not right' });
+    if (!verifyPassword(String(req.body?.current || ''), stored && stored.passwordHash)) { audit('password_change_failed', { req, detail: 'current password wrong' }); return res.status(400).json({ error: 'Your current password is not right' }); }
     const pw = passwordProblem(req.body.password);
     if (pw) return res.status(400).json({ error: pw });
     await users.updateOne({ _id: req.user._id }, { $set: { passwordHash: hashPassword(req.body.password), mustChangePassword: false, updatedAt: new Date() } });
     // Sign out everywhere else.
     await sessions.deleteMany({ userId: req.user._id, _id: { $ne: req.sessionId } });
+    await db.collection('push_devices').deleteMany({ userId: req.user._id, sessionId: { $ne: req.sessionId } }).catch(() => {});
+    audit('password_changed', { req });
     res.json(me(await users.findOne({ _id: req.user._id })));
   }));
 
@@ -325,6 +347,7 @@ function createAuth({ db, config, cache = null }) {
     const now = new Date();
     const user = { _id: crypto.randomUUID(), team: '', title: '', phone: '', hr: {}, ...value, active: true, passwordHash: hashPassword(temp), mustChangePassword: true, createdAt: now, updatedAt: now, createdBy: req.user._id };
     await users.insertOne(user);
+    audit('user_added', { req, detail: `${user.name} <${user.email}> as ${user.role}` });
     res.status(201).json({ user: publicUser(user, req.user), temporaryPassword: temp });
   }));
 
@@ -347,6 +370,8 @@ function createAuth({ db, config, cache = null }) {
     if (value.role && value.role !== 'employee' && target.leadPowers) value.leadPowers = null;
     await users.updateOne({ _id: target._id }, { $set: { ...value, updatedAt: new Date() } });
     if (value.active === false) await sessions.deleteMany({ userId: target._id });
+    const changed = [value.role && value.role !== target.role && `role ${target.role} -> ${value.role}`, value.active === false && target.active !== false && 'switched off', value.active === true && target.active === false && 'switched on', value.email && value.email !== target.email && `email ${target.email} -> ${value.email}`].filter(Boolean);
+    if (changed.length) audit('user_changed', { req, detail: `${target.name}: ${changed.join(', ')}` });
     res.json({ user: publicUser(await users.findOne({ _id: target._id }), req.user) });
   }));
 
@@ -362,6 +387,7 @@ function createAuth({ db, config, cache = null }) {
       ? { $set: { leadPowers: { by: req.user.hidden ? 'Nextup' : req.user.name, byId: req.user._id, at: now }, updatedAt: now } }
       : { $set: { leadPowers: null, updatedAt: now } };
     await users.updateOne({ _id: target._id }, update);
+    audit('lead_powers', { req, detail: `${target.name}: ${req.body.grant ? 'given' : 'taken back'}` });
     res.json({ user: publicUser(await users.findOne({ _id: target._id }), req.user) });
   }));
 
@@ -374,6 +400,8 @@ function createAuth({ db, config, cache = null }) {
     if (pw) return res.status(400).json({ error: pw });
     await users.updateOne({ _id: target._id }, { $set: { passwordHash: hashPassword(temp), mustChangePassword: true, updatedAt: new Date() } });
     await sessions.deleteMany({ userId: target._id });
+    await db.collection('push_devices').deleteMany({ userId: target._id }).catch(() => {});
+    audit('password_reset', { req, detail: `temporary password set for ${target.name}` });
     res.json({ temporaryPassword: temp });
   }));
 
@@ -398,6 +426,8 @@ function createAuth({ db, config, cache = null }) {
       passwordHash: '!', mustChangePassword: false, leadPowers: null, phone: '', updatedAt: now,
     } });
     await sessions.deleteMany({ userId: target._id });
+    await db.collection('push_devices').deleteMany({ userId: target._id }).catch(() => {});
+    audit('user_deleted', { req, detail: `${target.name} <${target.email}>` });
     // Off every project team (with a line in the project's history); everything they wrote keeps their name.
     const projectsCol = db.collection('projects');
     for (const p of await projectsCol.find({ 'team.userId': target._id }, { projection: { team: 1 } }).toArray()) {

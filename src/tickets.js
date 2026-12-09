@@ -821,15 +821,30 @@ function createTickets({ db, requireUser, live }) {
     res.status(201).json({ photo: { id: doc._id, name: doc.name, w: doc.w, h: doc.h } });
   }));
 
-  router.get(['/ticket-photos/:id', '/event-photos/:id'], wrap(async (req, res) => {
+  // Since 1.18 a photo needs a signed-in person who may open its ticket (the app loads it with the token,
+  // see PhotoImg in the dashboard). Before, anyone holding the link could open it.
+  // Who may open a photo: whoever sees the whole ticket (managers, the person in charge, the reporter),
+  // whoever uploaded it, or someone who can see a timeline entry that shows it (department-private
+  // entries stay private, their photos too).
+  async function mayOpenPhoto(user, t, p) {
+    if (!user || !t) return false;
+    if (seesAll(user, t) || p.byId === user._id) return true;
+    const entries = await log.find({ eventId: t._id, 'photos.id': p._id }).toArray();
+    return entries.some((e) => entryVisible(user, t, e));
+  }
+
+  router.get(['/ticket-photos/:id', '/event-photos/:id'], requireUser('tickets.view'), wrap(async (req, res) => {
     const thumb = req.query.size === 'thumb';
     const p = await photos.findOne({ _id: String(req.params.id) }, { projection: thumb ? { data: 0 } : { thumb: 0 } });
     if (!p) return res.status(404).json({ error: 'Photo not found' });
+    const owner = await tickets.findOne({ _id: p.eventId });
+    if (!owner || !(await mayOpenPhoto(req.user, owner, p))) return res.status(404).json({ error: 'Photo not found' });
     const b64 = thumb ? (p.thumb || null) : p.data;
     if (!b64) return res.redirect(302, `${req.baseUrl}/ticket-photos/${p._id}`);
+    res.set('Vary', 'Authorization');
     res.set('Content-Type', thumb ? 'image/jpeg' : p.type);
     res.set('Content-Disposition', `inline; filename="${p.name.replace(/"/g, '')}"`);
-    res.set('Cache-Control', 'private, max-age=604800, immutable');
+    res.set('Cache-Control', 'private, no-store');
     res.send(Buffer.from(b64, 'base64'));
   }));
 

@@ -31,9 +31,9 @@ services:
         sync: false
       - key: TELEGRAM_CHAT_ID
         sync: false
-      # The inventory app works without sign-in; set false to require hub logins again.
+      # Since 1.18 the inventory needs a hub login. Only set true to open it to anyone again (not recommended).
       - key: INVENTORY_OPEN
-        value: "true"
+        value: "false"
       # The free plan sleeps after 15 minutes without visitors; this keeps it awake.
       - key: KEEP_AWAKE
         value: true

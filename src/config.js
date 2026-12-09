@@ -52,8 +52,18 @@ module.exports = {
   // published releases, a machine's own bugs) are never locked.
   // The inventory app without sign-in: on unless INVENTORY_OPEN=false. Anyone with the hub's address can then
   // read and change the inventory (only the inventory; everything else still needs a login).
-  INVENTORY_OPEN: !/^(0|false|no|off)$/i.test(process.env.INVENTORY_OPEN || ''),
-  LOCK_BUG_ROUTES: /^(1|true|yes)$/i.test(process.env.LOCK_BUG_ROUTES || ''),
+  // Since 1.18 both are locked unless you open them on purpose: INVENTORY_OPEN=true lets anyone with the
+  // address use the inventory without signing in; LOCK_BUG_ROUTES=false reopens the maintainer routes.
+  INVENTORY_OPEN: /^(1|true|yes|on)$/i.test(process.env.INVENTORY_OPEN || ''),
+  LOCK_BUG_ROUTES: !/^(0|false|no|off)$/i.test(process.env.LOCK_BUG_ROUTES || ''),
+  // Optional: the robots' own routes then need X-Robot-Key with this value (see src/app.js, robotKey).
+  ROBOT_KEY: (process.env.ROBOT_KEY || '').trim(),
+  // Browser pages allowed to call the API besides your computer / office network and the Android app
+  // (comma-separated, e.g. https://hub.nextuprobotics.com). * = any site, as before 1.18.
+  CORS_ORIGINS: (process.env.CORS_ORIGINS || '').split(',').map((s) => s.trim().replace(/\/$/, '')).filter(Boolean),
+  // General limits per 5 minutes (on top of the sign-in limits): per signed-in person, per address otherwise.
+  RATE_USER_5MIN: num(process.env.RATE_USER_5MIN, 3000),
+  RATE_IP_5MIN: num(process.env.RATE_IP_5MIN, 1500),
   RELEASE_TOKEN: (process.env.RELEASE_TOKEN || '').trim(),
 
   // ── HR ──

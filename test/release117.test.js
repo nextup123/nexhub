@@ -88,6 +88,14 @@ test('tickets: tasks are split by department; members see and move only theirs; 
   assert.ok(!(await as(sw)('GET', `/tickets/${id}`)).body.log.some((e) => /K3/.test(e.text)));
   assert.ok((await as(el2)('GET', `/tickets/${id}`)).body.log.some((e) => /K3/.test(e.text)));
   assert.ok((await as(a)('GET', `/tickets/${id}`)).body.log.some((e) => /K3/.test(e.text)));
+  // (1.18) A photo on an Electrical-only update: Electrical and the person in charge open it; Software does not.
+  const JPEG = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
+  const pic = (await as(el)('POST', `/tickets/${id}/photos`, { name: 'k3.jpg', type: 'image/jpeg', data: JPEG, width: 1, height: 1 })).body.photo;
+  assert.strictEqual((await as(el)('POST', `/tickets/${id}/log`, { text: 'Photo of K3', department: 'Electrical', photoIds: [pic.id] })).status, 201);
+  const photoAs = async (who) => (await as(who)('GET', `/ticket-photos/${pic.id}`)).status;
+  assert.strictEqual(await photoAs(el2), 200);
+  assert.strictEqual(await photoAs(a), 200);
+  assert.strictEqual(await photoAs(sw), 404, 'another department cannot open the photo by its link');
   // The ticket list hides another department's last update too.
   const row = (await as(sw)('GET', '/tickets?scope=mine')).body.tickets.find((t) => t._id === id);
   assert.ok(!/K3/.test(row.lastLog.text));
