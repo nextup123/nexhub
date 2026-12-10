@@ -98,6 +98,10 @@ const PERMISSIONS = {
   'bugs.comment': ['founder', 'lead', 'employee', 'intern'],
   'bugs.triage': ['founder', 'lead'],              // change anything, and give a bug to someone to fix (HR too)
   'releases.publish': ['founder', 'lead'],
+  // client updates (since 1.20): send WhatsApp / email updates with photos to a client's POC or owner from any
+  // record, and keep saved recipient groups. The team of a project may also send on that project's records
+  // (see src/clientUpdates.js); everyone who can open a record sees what was sent on it.
+  'updates.send': ['founder', 'lead'],
   'apps.manage': ['founder'],
 };
 

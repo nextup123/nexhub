@@ -6,8 +6,15 @@
  * Attendance (one document per person per day, _id "<userId>:<YYYY-MM-DD>")
  *   Founders do not track attendance (since 1.14): they count as always present, are left out of the
  *   boards and month grids, and cannot check in. Their leave works as before (and shows on the calendar).
- *   POST /attendance/check-in        { mode: office|wfh|site, note }   yourself, today
- *   POST /attendance/check-out       { note }
+ *   POST /attendance/check-in        { mode: office|wfh|site, note, location: { lat, lng, accuracy } }   yourself, today
+ *   POST /attendance/check-out       { note, location }
+ *   GET  /attendance/network         is this request on the office Wi-Fi? (+ every address candidate, for HR)
+ *   Since 1.19 every check-in proves where it came from (src/attendanceRules.js, rules in HR → Policy):
+ *     office      only from an office Wi-Fi address (method "office_ip"), or with the phone's location inside a
+ *                 place marked "office" (method "gps"). Until HR lists an address: allowed, method "unverified".
+ *     site / wfh  the phone's location is required and kept (method "gps"), with the nearest known place and
+ *                 the distance; far from every place is flagged (or refused, when HR picks "near_place").
+ *     HR edits    method "hr".
  *   GET  /attendance/today           your day, plus who is in / on leave / not in yet (team for leads, everyone for HR and founders)
  *   GET  /attendance/month?month=2026-11&userId=   day-by-day grid with totals (scope by role)
  *   PUT  /attendance/:userId/:date   correct a day (HR, founder)
@@ -31,6 +38,7 @@ const crypto = require('crypto');
 const express = require('express');
 const { can, isTop, hasLeadPowers, tracksAttendance } = require('./permissions');
 const D = require('./dates');
+const R = require('./attendanceRules');
 
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const str = (v, max) => (v === undefined || v === null ? '' : String(v).trim().slice(0, max));
@@ -116,6 +124,88 @@ function createHr({ db, config, requireUser, publicUser, policy }) {
     await compOffs.deleteMany({ _id: `${userId}:${date}`, source: 'attendance' });
   }
 
+  /**
+   * How a check-in shows where it came from: the office Wi-Fi address, or the phone's location.
+   * Returns { fields } to keep on the record, or { error, status, code } to refuse it.
+   * lenient (check-out): never refuses, only records what it can.
+   */
+  function whereFrom(req, p, mode, { lenient = false } = {}) {
+    const rules = { ...R.DEFAULT_ATTENDANCE, ...(p.attendance || {}) };
+    const { ip } = R.clientAddress(req, config);
+    const office = R.officeNetworkOf(rules, ip);
+    const loc = R.parseLocation(req.body?.location);
+    const gps = (l, kind) => {
+      const near = R.nearestPlace(rules, l, kind ? { kind } : {});
+      const lowAccuracy = l.accuracyM !== null && l.accuracyM > rules.maxAccuracyM;
+      return {
+        ...l,
+        place: near ? near.name : null, placeKind: near ? near.kind : null, distanceM: near ? near.distanceM : null,
+        inside: near ? near.inside : null,
+        // Far from every known place (only when HR has listed some), or a rough fix: HR sees a flag.
+        away: !!near && !near.inside, lowAccuracy,
+      };
+    };
+    if (lenient) {
+      if (office) return { fields: { method: 'office_ip', ip, network: office.label || office.ip } };
+      if (loc) return { fields: { method: 'gps', location: gps(loc) } };
+      return { fields: { method: 'none' } };
+    }
+    if (mode === 'office') {
+      if (office) return { fields: { method: 'office_ip', ip, network: office.label || office.ip, onOfficeNetwork: true } };
+      // Office Wi-Fi down, or its address changed: the phone's location inside a place marked "office".
+      if (loc) {
+        const near = R.nearestPlace(rules, loc, { kind: 'office' });
+        if (near && near.inside) return { fields: { method: 'gps', location: gps(loc, 'office'), onOfficeNetwork: false } };
+      }
+      if (!rules.officeNetworks.length || !rules.officeNeedsNetwork) {
+        return { fields: { method: rules.officeNetworks.length ? 'not_checked' : 'unverified', ip, ...(loc ? { location: gps(loc) } : {}), onOfficeNetwork: false } };
+      }
+      return {
+        status: 403, code: 'not_office_network',
+        error: loc
+          ? 'You are not on the office Wi-Fi and your location is not at the office. Connect to the office Wi-Fi, or check in as Customer site or Work from home.'
+          : 'You are not on the office Wi-Fi. Connect to it and try again, or check in as Customer site or Work from home (your phone will ask for your location).',
+        extra: { ip },
+      };
+    }
+    // Customer site or work from home: the phone's location.
+    if (!loc) {
+      if (rules.outsideNeedsLocation) {
+        return { status: 400, code: 'location_required', error: 'Outside the office, check-in needs your location. Allow location for the Nextup app and try again.' };
+      }
+      return { fields: { method: office ? 'office_ip' : 'none', ...(office ? { ip, network: office.label || office.ip } : {}), onOfficeNetwork: !!office } };
+    }
+    const where = gps(loc);
+    if (rules.gpsRule === 'near_place' && where.away) {
+      return {
+        status: 403, code: 'too_far',
+        error: `You are ${(where.distanceM / 1000).toFixed(1)} km from the nearest known place (${where.place}). Check-in from here is not allowed: ask HR to add this site.`,
+        extra: { nearest: { name: where.place, distanceM: where.distanceM } },
+      };
+    }
+    return { fields: { method: 'gps', location: where, onOfficeNetwork: !!office } };
+  }
+
+  router.get('/attendance/network', requireUser('attendance.self'), wrap(async (req, res) => {
+    const p = await policy.get();
+    const rules = { ...R.DEFAULT_ATTENDANCE, ...(p.attendance || {}) };
+    const { ip, source } = R.clientAddress(req, config);
+    const office = R.officeNetworkOf(rules, ip);
+    const body = {
+      ip,
+      onOfficeNetwork: !!office,
+      network: office ? (office.label || office.ip) : null,
+      officeConfigured: rules.officeNetworks.length > 0,
+      officeNeedsNetwork: rules.officeNeedsNetwork,
+      outsideNeedsLocation: rules.outsideNeedsLocation,
+      gpsRule: rules.gpsRule,
+      officePlaces: rules.places.filter((x) => x.kind === 'office').length,
+    };
+    // HR checks once, from the office, that the hub reads the right address (ATTENDANCE_IP_FROM).
+    if (can(req.user, 'hr.policy')) body.debug = { source, setting: String(config.ATTENDANCE_IP_FROM || 'auto'), trustProxy: String(config.TRUST_PROXY), candidates: R.addressCandidates(req) };
+    res.json(body);
+  }));
+
   const ALWAYS_PRESENT = 'Founders do not track attendance: you are always counted as present. Leave still works as usual.';
   router.post('/attendance/check-in', requireUser('attendance.self'), wrap(async (req, res) => {
     if (!tracksAttendance(req.user)) return res.status(400).json({ error: ALWAYS_PRESENT, exempt: true });
@@ -124,11 +214,15 @@ function createHr({ db, config, requireUser, publicUser, policy }) {
     if (existing && existing.checkIn) return res.status(409).json({ error: 'You already checked in today', record: existing });
     const now = new Date();
     const p = await policy.get();
+    const mode = MODES.includes(req.body?.mode) ? req.body.mode : 'office';
+    const proof = whereFrom(req, p, mode);
+    if (proof.error) return res.status(proof.status).json({ error: proof.error, code: proof.code, ...(proof.extra || {}) });
     const late = D.minutesIn(tz, now) > policy.officeStartMin(p) + p.lateAfterMin && workDays.has(D.weekday(date));
     const record = {
       _id: dayId(req.user._id, date), userId: req.user._id, date, checkIn: now, checkOut: null, hours: null,
-      mode: MODES.includes(req.body?.mode) ? req.body.mode : 'office', status: 'present', late,
+      mode, status: 'present', late,
       note: str(req.body?.note, 300), source: 'self', updatedAt: now,
+      ...proof.fields,
     };
     await attendance.updateOne({ _id: record._id }, { $set: record }, { upsert: true });
     const compOff = await creditCompOff(req.user, date, 1);
@@ -145,6 +239,11 @@ function createHr({ db, config, requireUser, publicUser, policy }) {
     const hours = hoursBetween(rec.checkIn, now);
     const p = await policy.get();
     const set = { checkOut: now, hours, status: hours < p.halfDayHours ? 'half_day' : 'present', updatedAt: now };
+    // Where the check-out came from is kept too, but never stops anyone from checking out.
+    const out = whereFrom(req, p, rec.mode, { lenient: true });
+    set.checkOutMethod = out.fields.method;
+    if (out.fields.location) set.checkOutLocation = out.fields.location;
+    if (out.fields.ip) set.checkOutIp = out.fields.ip;
     if (req.body?.note) set.note = [rec.note, str(req.body.note, 300)].filter(Boolean).join(' · ');
     await attendance.updateOne({ _id: rec._id }, { $set: set });
     // Less than a half day's work on an off day earns half a comp off.
@@ -156,7 +255,12 @@ function createHr({ db, config, requireUser, publicUser, policy }) {
   function dayStatus({ date, record, leave, holiday, today }) {
     if (record && record.status && record.source !== 'self' && !record.checkIn) return { status: record.status, note: record.note };
     if (record && record.checkIn) {
-      return { status: record.status, checkIn: record.checkIn, checkOut: record.checkOut, hours: record.hours ?? null, mode: record.mode, late: record.late, note: record.note };
+      return {
+        status: record.status, checkIn: record.checkIn, checkOut: record.checkOut, hours: record.hours ?? null, mode: record.mode, late: record.late, note: record.note,
+        // Since 1.19: how the check-in proved where it came from.
+        method: record.method || (record.source === 'hr' ? 'hr' : 'none'), network: record.network || null, location: record.location || null,
+        checkOutMethod: record.checkOutMethod || null, checkOutLocation: record.checkOutLocation || null,
+      };
     }
     if (holiday && holiday.kind !== 'optional') return { status: 'holiday', label: holiday.name };
     if (leave) return { status: 'leave', leaveType: leave.type, halfDay: leave.halfDay };
@@ -179,7 +283,7 @@ function createHr({ db, config, requireUser, publicUser, policy }) {
     return people.map((u) => {
       const mine = leaveList.filter((l) => l.userId === u._id);
       const cells = {};
-      const totals = { present: 0, half_day: 0, absent: 0, leave: 0, late: 0, wfh: 0, hours: 0 };
+      const totals = { present: 0, half_day: 0, absent: 0, leave: 0, late: 0, wfh: 0, hours: 0, officeIp: 0, gps: 0, flagged: 0 };
       for (const date of days) {
         const leave = mine.find((l) => l.from <= date && l.to >= date);
         const c = dayStatus({ date, record: rec.get(dayId(u._id, date)), leave, holiday: hol.get(date), today });
@@ -187,6 +291,9 @@ function createHr({ db, config, requireUser, publicUser, policy }) {
         if (c.status in totals) totals[c.status] += 1;
         if (c.late) totals.late += 1;
         if (c.mode === 'wfh') totals.wfh += 1;
+        if (c.method === 'office_ip') totals.officeIp += 1;
+        if (c.method === 'gps') totals.gps += 1;
+        if (c.location && (c.location.away || c.location.lowAccuracy)) totals.flagged += 1;
         if (c.hours) totals.hours += c.hours;
       }
       totals.hours = Math.round(totals.hours * 10) / 10;
@@ -247,7 +354,7 @@ function createHr({ db, config, requireUser, publicUser, policy }) {
     const checkOut = at(b.checkOut);
     const record = {
       _id: dayId(userId, date), userId, date, status: b.status, checkIn, checkOut, hours: hoursBetween(checkIn, checkOut),
-      mode: MODES.includes(b.mode) ? b.mode : 'office', late: false, note: str(b.note, 300), source: 'hr', editedBy: req.user.name, updatedAt: new Date(),
+      mode: MODES.includes(b.mode) ? b.mode : 'office', late: false, note: str(b.note, 300), source: 'hr', method: 'hr', editedBy: req.user.name, updatedAt: new Date(),
     };
     await attendance.updateOne({ _id: record._id }, { $set: record }, { upsert: true });
     // HR marking someone present on a Sunday or holiday gives the comp off too; anything else takes an automatic one back.

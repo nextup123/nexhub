@@ -31,6 +31,9 @@ const M = require('./models');
  *   hr_settings          HR's policy (_id "policy"): leave types and rules, comp off, work week, reimbursement settings (1.17)
  *   hr_policy_history    every earlier version of the policy, with who replaced it and when
  *   comp_offs            comp off credits, one per person per day worked on a Sunday or holiday (_id "<userId>:<date>")
+ *   client_updates       (1.20) messages sent to clients by WhatsApp / email from any record (UPD-n), with each delivery result
+ *   update_groups        (1.20) saved recipient lists (client POC, owner…) with phone and email
+ *   update_photos        (1.20) photos attached to those messages
  *   reimbursements       expense reimbursement claims (RMB-n once submitted): lines, bike trips, decision, payments
  *   reimbursement_files  bills and receipts attached to a claim (base64)
  *   notifications        each person's inbox (tagged, assigned, updates); removed after 120 days
@@ -216,6 +219,9 @@ const INDEXES = {
   notifications: [[{ userId: 1, createdAt: -1 }, {}], [{ userId: 1, readAt: 1 }, {}], [{ eventId: 1 }, {}], [{ bugNumber: 1 }, {}], [{ expiresAt: 1 }, { expireAfterSeconds: 0 }]],
   comp_offs: [[{ userId: 1, date: 1 }, {}]],
   hr_policy_history: [[{ replacedAt: -1 }, {}]],
+  client_updates: [[{ ref: 1 }, { unique: true }], [{ 'subject.kind': 1, 'subject.id': 1, at: -1 }, {}], [{ at: -1 }, {}], [{ 'whatsapp.results.messageId': 1 }, { sparse: true }]],
+  update_groups: [[{ nameKey: 1 }, {}], [{ clientId: 1 }, {}]],
+  update_photos: [[{ createdAt: 1 }, {}]],
   reimbursements: [[{ ref: 1 }, { unique: true, partialFilterExpression: { ref: { $type: 'string' } } }], [{ userId: 1, updatedAt: -1 }, {}], [{ status: 1, submittedAt: -1 }, {}], [{ team: 1, status: 1 }, {}]],
   reimbursement_files: [[{ claimId: 1 }, {}]],
   project_entries: [[{ projectId: 1, createdAt: -1 }, {}], [{ kind: 1, status: 1 }, {}], [{ kind: 1, date: 1 }, {}]],

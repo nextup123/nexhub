@@ -19,6 +19,7 @@ const { createImporter, importRoutes } = require('./importer');
 const { createInventory, migrateInventory } = require('./inventory');
 const { createAssets } = require('./assets');
 const { createTickets, migrateTickets } = require('./tickets');
+const { createClientUpdates } = require('./clientUpdates');
 const { can, isTop, ROLES, ROLE_LABELS } = require('./permissions');
 const { createSync } = require('./sync');
 const { createPush } = require('./push');
@@ -45,7 +46,7 @@ const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).cat
 const PUBLIC_BUG_FIELDS = { _id: 0, number: 1, title: 1, status: 1, fixedInVersion: 1, clientReportId: 1, createdAt: 1, updatedAt: 1 };
 
 // Answers that are never cached: time-sensitive, not JSON, or already cheap.
-const NO_CACHE = [/^\/security\//, /^\/stream$/, /^\/sync$/, /^\/push\//, /^\/notifications\//, /^\/health$/, /^\/auth\/me$/, /^\/attendance\/today/, /^\/contact-submissions\/export\.csv$/, /^\/inventory\/(export\.(xlsx|pdf)|template\.csv)$/, /^\/assets\/labels\.pdf$/, /^\/projects\/[^/]+\/assets\/export\.xlsx$/, /^\/attachments\//, /^\/(event|ticket)-photos\//, /^\/reimbursements\/[^/]+\/(form\.pdf|files\/)/];
+const NO_CACHE = [/^\/security\//, /^\/stream$/, /^\/sync$/, /^\/push\//, /^\/notifications\//, /^\/health$/, /^\/auth\/me$/, /^\/attendance\/(today|network)/, /^\/contact-submissions\/export\.csv$/, /^\/inventory\/(export\.(xlsx|pdf)|template\.csv)$/, /^\/assets\/labels\.pdf$/, /^\/projects\/[^/]+\/assets\/export\.xlsx$/, /^\/attachments\//, /^\/update-photos\//, /^\/updates\/config$/, /^\/(event|ticket)-photos\//, /^\/reimbursements\/[^/]+\/(form\.pdf|files\/)/];
 // Bug reports, releases and machines: the robots write these often, so they have their own generation.
 const ROBOT_AREA = /^\/(apps|bugs|attachments)(\/|$)/;
 // Tickets (project events before 1.15), their tasks, timelines and photos, and each person's notifications:
@@ -56,7 +57,7 @@ const areaOf = (path) => (ROBOT_AREA.test(path) ? 'robot' : EVENTS_AREA.test(pat
 // Changes that do not tell the open dashboards to reload: sign-ins, and the robots' heartbeats.
 const VERSION = require('../package.json').version;
 const EXPOSED_HEADERS = ['Retry-After', 'RateLimit-Limit', 'RateLimit-Remaining', 'RateLimit-Reset', 'Content-Disposition', 'ETag'];
-const QUIET = [/^\/auth\/(login|logout)$/, /^\/apps\/[^/]+\/machines\/heartbeat$/, /^\/push\//];
+const QUIET = [/^\/whatsapp\/webhook$/, /^\/updates\/photos$/, /^\/auth\/(login|logout)$/, /^\/apps\/[^/]+\/machines\/heartbeat$/, /^\/push\//];
 
 function createApp({ db, config = defaultConfig, cache = createCache(), live = createLive(), notifier = null }) {
   notifier = notifier || createNotifier({ config, live });
@@ -76,7 +77,8 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   app.use(cors(corsOptions(config, EXPOSED_HEADERS)));
   // Not the live stream: it must reach the dashboard as each event is written.
   app.use(compression({ filter: (req, res) => !/\/stream$/.test(req.path) && compression.filter(req, res) }));
-  app.use(express.json({ limit: '2mb' }));
+  // Meta's webhook signs the exact bytes it sent: keep them for that one route (src/clientUpdates.js).
+  app.use(express.json({ limit: '2mb', verify: (req, res, buf) => { if (req.url.includes('/whatsapp/webhook')) req.rawBody = buf; } }));
   // Since 1.18: no MongoDB operators in a body or query, whatever a route forgets to check (src/security.js).
   app.use(rejectOperators);
   // The phone app asks "has this page changed?" with X-If-None-Match (the ETag it saved). Browsers add
@@ -568,6 +570,9 @@ function createApp({ db, config = defaultConfig, cache = createCache(), live = c
   // Assets first: its /inventory/projects must not be read as an inventory item id.
   api.use(createAssets({ db, requireUser: auth.requireUser, open: !!config.INVENTORY_OPEN }).router);
   api.use(createInventory({ db, requireUser: auth.requireUser, open: !!config.INVENTORY_OPEN }).router);
+  // Client updates by WhatsApp / email from any record (1.20).
+  const clientUpdates = createClientUpdates({ db, config, requireUser: auth.requireUser, messenger: config.messenger || null, rawEnv: config.rawEnv || process.env });
+  api.use(clientUpdates.router);
   api.use(createContactRoutes({ db, config, requireUser: auth.requireUser, notifier }));
 
   // ── Live updates for the dashboard ──────────────────────────

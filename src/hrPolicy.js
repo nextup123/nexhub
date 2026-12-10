@@ -23,6 +23,7 @@
  */
 
 const express = require('express');
+const { DEFAULT_ATTENDANCE, normaliseAttendance } = require('./attendanceRules');
 
 const MODES = ['monthly_carry', 'monthly', 'yearly', 'earned', 'unlimited'];
 const MODE_LABELS = {
@@ -55,6 +56,8 @@ const DEFAULT_POLICY = {
     submitWithinDays: 30,
     categories: ['Travel (bus / train / flight / cab)', 'Food', 'Lodging', 'Fuel', 'Tools and material', 'Courier', 'Phone and internet', 'Other'],
   },
+  // Since 1.19: office Wi-Fi addresses, location for check-ins outside, known places (src/attendanceRules.js).
+  attendance: DEFAULT_ATTENDANCE,
   notes: '',
 };
 
@@ -120,6 +123,11 @@ function normalisePolicy(b, current) {
     if (!cats.length) return { error: 'Keep at least one expense category' };
     out.reimbursement = { bikeRatePerKm: Math.round(rate * 100) / 100, submitWithinDays: Math.floor(within), categories: cats };
   }
+  if (b.attendance !== undefined) {
+    const r = normaliseAttendance(b.attendance, base.attendance || DEFAULT_ATTENDANCE);
+    if (r.error) return { error: r.error };
+    out.attendance = r.value;
+  }
   if (b.notes !== undefined) out.notes = str(b.notes, 4000);
   return { value: out };
 }
@@ -144,7 +152,7 @@ function createPolicy({ db, config, requireUser }) {
     if (cached && Date.now() - cachedAt < 30000) return cached;
     const doc = await coll.findOne({ _id: 'policy' });
     const d = defaults();
-    const p = doc ? { ...d, ...doc, reimbursement: { ...d.reimbursement, ...(doc.reimbursement || {}) }, compOff: { ...d.compOff, ...(doc.compOff || {}) } } : { ...d, _id: 'policy', version: 0 };
+    const p = doc ? { ...d, ...doc, reimbursement: { ...d.reimbursement, ...(doc.reimbursement || {}) }, compOff: { ...d.compOff, ...(doc.compOff || {}) }, attendance: { ...d.attendance, ...(doc.attendance || {}) } } : { ...d, _id: 'policy', version: 0 };
     // Types added in a later version show up (switched off) in older saved policies.
     for (const t of d.leaveTypes) if (!p.leaveTypes.some((x) => x.key === t.key)) p.leaveTypes.push({ ...t, active: false });
     cached = p;
@@ -159,7 +167,12 @@ function createPolicy({ db, config, requireUser }) {
   const { can } = require('./permissions');
 
   router.get('/hr/policy', requireUser(), wrap(async (req, res) => {
-    const p = await get();
+    let p = await get();
+    // The office's addresses and the places list are for HR: others only see how check-in works.
+    if (!can(req.user, 'hr.policy') && p.attendance) {
+      const a = p.attendance;
+      p = { ...p, attendance: { officeNeedsNetwork: a.officeNeedsNetwork, outsideNeedsLocation: a.outsideNeedsLocation, gpsRule: a.gpsRule, officeNetworkCount: (a.officeNetworks || []).length, placeCount: (a.places || []).length } };
+    }
     res.json({ policy: p, modes: MODES, modeLabels: MODE_LABELS, builtIn: BUILT_IN, canEdit: can(req.user, 'hr.policy') });
   }));
   router.put('/hr/policy', requireUser('hr.policy'), wrap(async (req, res) => {

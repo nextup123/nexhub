@@ -56,6 +56,7 @@ Everything else has a sensible default and can be left out. Set one only if you 
 | `CONTACT_ORIGINS` | any site | only these sites may send the contact form, e.g. `https://nextuprobotics.com` |
 | `CONTACT_BURST`, `CONTACT_DAILY`, `CONTACT_PER_EMAIL_DAILY` | `3`, `10`, `5` | contact form limits |
 | `TRUST_PROXY` | `1` | proxies in front of the server (right for Render) |
+| `ATTENDANCE_IP_FROM` | `auto` | where an Office check-in reads the visitor's address: `auto` (CF-Connecting-IP if present, else req.ip), `req.ip`, `cf-connecting-ip`, `true-client-ip`, `x-real-ip`, `xff:N` (since 1.19) |
 | `IP_SALT` | the setup key | salt for stored visitor-address hashes |
 | `LOCK_BUG_ROUTES`, `RELEASE_TOKEN` | off | see [The apps and robots keep working](#the-apps-and-robots-keep-working) |
 | `CACHE_TTL` | `60` | seconds a cached dashboard answer may live (changes clear it at once anyway) |
@@ -749,3 +750,64 @@ Most of it lives in `src/security.js`. What changes for you:
 - `/api/v1/health` no longer shows the database name or connection errors (see the Render logs).
 
 Tests: `test/security.test.js`. Tested on the in-memory fake database only, never against a real MongoDB.
+
+
+## Release 1.19: office Wi-Fi and location check-in
+
+Every check-in now proves where it came from, and each day says how (`method`):
+
+| Check-in as | Accepted when | method |
+| --- | --- | --- |
+| Office | the request comes from an office Wi-Fi address HR listed | `office_ip` (address + name kept) |
+| Office, Wi-Fi down | the phone's location is inside a place marked Office | `gps` |
+| Office, no address listed yet | always (nobody is locked out on day one) | `unverified` |
+| Customer site / Work from home | the phone sends its location (lat, lng, accuracy) | `gps` |
+| HR correction | | `hr` |
+
+- HR edits everything in the app: Attendance → **Office Wi-Fi and places** (stored in the HR policy, `attendance` part,
+  with history). "Add this as office Wi-Fi" takes the address the hub sees right now; ranges like `49.36.120.0/29` work.
+- Places (office, customer sites) have a radius. A GPS check-in keeps the nearest place and the distance.
+  Default rule **log**: a check-in far from every place is accepted and flagged (red "Check" on the board, red line in
+  the month grid). HR can switch to **near_place** to refuse those instead. Rough fixes (worse than 1000 m by default) are flagged.
+- Who sees a location: the person, their lead (their team) and HR/founders, same as attendance. The office addresses
+  and places are not shown to employees. A GPS check-in does not keep the phone's network address.
+- Check-out records how it came in too (`checkOutMethod`, `checkOutLocation`), but never refuses.
+- `GET /attendance/network`: is this request on the office Wi-Fi? For HR also every address candidate, so you can check
+  once from the office that the hub reads the right one. On Render the address comes through proxies (and Cloudflare);
+  if "This device reaches the hub from" does not match whatismyip.com on the same office device, set `ATTENDANCE_IP_FROM`.
+- Limits: an office address check proves the request came through the office line, not who is holding the phone; a
+  rooted phone can fake GPS. Both are logged so HR can spot patterns.
+- Tests: `test/release119.test.js` (fake database only).
+
+## Release 1.20: client updates by WhatsApp and email
+
+Tell a client's POC or owner that work is done, or what you need from them before you can go on, from any
+record: a project, a robot in production, a bug report, a ticket, a client or a website enquiry. Write a
+message, add up to 6 photos, pick who gets it, and press **WhatsApp**, **Email** or **Send both**. Every send
+is kept on the record (UPD-n) with who sent it and what happened to each message. Code: `src/clientUpdates.js`
+(routes, groups, log) and `src/messaging.js` (delivery).
+
+**Who gets it.** The composer suggests the client's contacts (Clients → contacts), a project's site contact,
+a bug's reporter or an enquirer. Save any list as a group ("Verma POC + owner") so you never type it again;
+groups made on a client's record are shown first on all of that client's records. Numbers typed without a
+country code get `DEFAULT_COUNTRY_CODE` (91).
+
+**Who may send.** Founders, HR, leads (and lead powers), the super user, and the team of the project the
+record belongs to. Everyone who can open the record sees what was sent, without phone numbers and addresses.
+
+**How it is delivered.** Each channel works without any setup ("link" mode) and gets better with setup:
+
+| | Nothing set (default) | Set up |
+|---|---|---|
+| WhatsApp | The dashboard opens WhatsApp with the text filled in, one tap per person. In the Android app, WhatsApp's share screen opens with the photos too. | `WHATSAPP_TOKEN` + `WHATSAPP_PHONE_NUMBER_ID`: the hub sends from your business number. With `WHATSAPP_TEMPLATE` it works at any time (approved template); photos follow as images, which WhatsApp only delivers if the client wrote to you in the last 24 hours. Without a template, only within those 24 hours. Delivered / read ticks with the webhook. |
+| Email | The mail app opens with the addresses, subject and text (attach the photos yourself). | `BREVO_API_KEY` (free, 300 a day) or `RESEND_API_KEY`, plus `EMAIL_FROM`: the hub sends one email to everyone with the photos attached. `SMTP_URL` works too, but not on Render's free plan, which blocks SMTP ports. |
+
+Setting up WhatsApp Cloud API (Meta): business.facebook.com → create a Meta app (type Business) → add
+WhatsApp → add and verify your business phone number (it must not be in use on the WhatsApp app) → create a
+system user with a permanent token (`whatsapp_business_messaging`) → create a Utility template, e.g. name
+`project_update`, body: `Hello {{1}}, update from Nextup Robotics on {{2}}: {{3}} — {{4}}`. Meta charges per
+template message (see their pricing page); replies inside the 24 hour window are free. Webhook (optional): URL
+`https://<hub>/api/v1/whatsapp/webhook`, verify token = `WHATSAPP_VERIFY_TOKEN`, field `messages`.
+
+Routes: see the comment at the top of `src/clientUpdates.js`. Collections: `client_updates`, `update_groups`,
+`update_photos` (photos picked but never sent are removed after a day).

@@ -87,6 +87,8 @@ module.exports = {
   CONTACT_PER_EMAIL_DAILY: num(process.env.CONTACT_PER_EMAIL_DAILY, 5), // per email or phone per 24 hours
   // How many proxies sit in front of the server (Render: 1). Needed to see the visitor's
   // real address in X-Forwarded-For; a wrong value makes everyone share one limit.
+  // Where an office check-in reads the visitor's address (src/attendanceRules.js): auto | req.ip | cf-connecting-ip | xff:N
+  ATTENDANCE_IP_FROM: (process.env.ATTENDANCE_IP_FROM || 'auto').trim(),
   TRUST_PROXY: process.env.TRUST_PROXY === undefined ? 1 : (/^\d+$/.test(process.env.TRUST_PROXY) ? Number(process.env.TRUST_PROXY) : process.env.TRUST_PROXY),
   // Visitor addresses are stored only as a salted hash. Defaults to the setup key, which is already secret.
   IP_SALT: process.env.IP_SALT || (process.env.SETUP_KEY || process.env.ADMIN_KEY || '').trim() || 'nextup-release-hub',
