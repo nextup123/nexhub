@@ -811,3 +811,12 @@ template message (see their pricing page); replies inside the 24 hour window are
 
 Routes: see the comment at the top of `src/clientUpdates.js`. Collections: `client_updates`, `update_groups`,
 `update_photos` (photos picked but never sent are removed after a day).
+
+## Release 1.21: person in charge, private attendance
+
+- **Person in charge of a project.** Edit a project → *Person in charge* (`inChargeId` on POST/PATCH /projects).
+  They are added to the team if missing, and lose the role when taken off the team. The person in charge of a
+  project, and of an open ticket, may send client updates on it (with the client's contacts and groups).
+- **Attendance is private.** Only founders, HR and the super user see other people's attendance (today's board
+  and the month). Leads and employees with lead powers see only their own. `attendance.team` now belongs to
+  nobody. Leads still see and approve their team's **leave**.

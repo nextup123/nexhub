@@ -120,7 +120,7 @@ test('lead powers: founders, HR and the super user give an employee lead powers 
   assert.strictEqual(g.body.user.role, 'employee', 'the role stays Employee');
   // Now they have every lead permission, but not founder-only ones.
   const me = (await as(emp)('GET', '/auth/me')).body;
-  for (const p of ['projects.manage', 'clients.manage', 'production.manage', 'assets.manage', 'attendance.team', 'leave.approve_team', 'bugs.triage', 'enquiries.view']) assert.ok(me.permissions.includes(p), p);
+  for (const p of ['projects.manage', 'clients.manage', 'production.manage', 'assets.manage', 'leave.approve_team', 'bugs.triage', 'enquiries.view']) assert.ok(me.permissions.includes(p), p);
   assert.ok(!me.permissions.includes('projects.delete'));
   assert.ok(!me.permissions.includes('users.grant_lead'));
   assert.ok(me.user.leadPowers);
@@ -149,7 +149,7 @@ test('HR can delete like a founder', async () => {
 });
 
 // ── Attendance ────────────────────────────────────────────────
-test('check in and out once a day; leads see their team, HR sees everyone', async () => {
+test('check in and out once a day; only HR and founders see others (leads too see only their own)', async () => {
   const { emp, other, lead, hr, as } = await company();
   const inn = await as(emp)('POST', '/attendance/check-in', { mode: 'office' });
   assert.strictEqual(inn.status, 201);
@@ -161,7 +161,9 @@ test('check in and out once a day; leads see their team, HR sees everyone', asyn
 
   const leadView = await as(lead)('GET', '/attendance/today');
   const names = leadView.body.board.map((b) => b.user.name);
-  assert.ok(names.includes('Ravi') && !names.includes('Sara'), 'a lead sees only their own team');
+  assert.ok(!names.includes('Ravi') && !names.includes('Sara'), 'since 1.21 attendance is private: a lead sees only their own');
+  const leadMonth = await as(lead)('GET', '/attendance/month');
+  assert.ok(leadMonth.body.people.every((p) => p.user._id === lead.user._id), 'not their team\'s month either');
   const hrView = await as(hr)('GET', '/attendance/today');
   assert.ok(hrView.body.board.map((b) => b.user.name).includes('Sara'));
   const empView = await as(other)('GET', '/attendance/today');

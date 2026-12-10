@@ -1,6 +1,6 @@
 {
   "name": "nextup-hub-api",
-  "version": "1.20.0",
+  "version": "1.21.0",
   "description": "Nextup company hub API: accounts and roles, attendance, leave, calendar, robot build stages, bug reports, release notes, update records, the website contact form, the inventory and tagged project assets, tickets with departments, HR policy, comp off and reimbursement claims (Express + MongoDB)",
   "private": true,
   "main": "src/index.js",

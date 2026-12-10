@@ -244,3 +244,31 @@ test('validation: channel, recipients, message', async () => {
   const ok = await as(lead)('POST', '/updates', { ...base, channels: ['whatsapp'], subject: { kind: 'general' } });
   assert.strictEqual(ok.status, 201, 'a general update is fine for managers');
 });
+
+test('1.21: the person in charge of a project (or of a ticket) sends client updates', async () => {
+  const { as, lead, sara, project } = await company({});
+  const s0 = (await as(sara)('GET', `/updates/subject?kind=project&id=${project._id}`)).body;
+  assert.strictEqual(s0.canSend, false);
+  // Made person in charge: joins the team and may send, with the client's contacts.
+  const r = await as(lead)('PATCH', `/projects/${project._id}`, { inChargeId: sara.user._id });
+  assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+  assert.strictEqual(r.body.project.inChargeName, 'Sara');
+  assert.ok(r.body.project.team.some((m) => m.userId === sara.user._id && m.role === 'In charge'));
+  assert.strictEqual((await as(sara)('GET', `/projects/${project._id}`)).body.project.inCharge, true);
+  const s1 = (await as(sara)('GET', `/updates/subject?kind=project&id=${project._id}`)).body;
+  assert.strictEqual(s1.canSend, true);
+  assert.ok(s1.contacts.some((c) => c.email === 'owner@verma.example'));
+  const sent = await as(sara)('POST', '/updates', { subject: { kind: 'project', id: project._id }, channels: ['whatsapp'], text: 'Cell is running.', recipients: [s1.contacts[0]] });
+  assert.strictEqual(sent.status, 201);
+  // Taken off the team: no longer in charge.
+  const off = await as(lead)('PATCH', `/projects/${project._id}`, { team: r.body.project.team.filter((m) => m.userId !== sara.user._id) });
+  assert.strictEqual(off.body.project.inChargeId, null);
+  assert.strictEqual((await as(lead)('PATCH', `/projects/${project._id}`, { inChargeId: 'nobody' })).status, 400);
+
+  // A ticket's person in charge sends on that ticket while it is open.
+  const t = (await as(lead)('POST', '/tickets', { type: 'service', title: 'Gripper service', subject: { kind: 'client', id: project.clientId }, ownerId: sara.user._id })).body.ticket;
+  assert.strictEqual(t.ownerId, sara.user._id, JSON.stringify(t).slice(0, 200));
+  const st = (await as(sara)('GET', `/updates/subject?kind=ticket&id=${t._id}`)).body;
+  assert.strictEqual(st.canSend, true);
+  assert.ok(st.contacts.length >= 2, 'the client\'s contacts');
+});

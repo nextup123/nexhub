@@ -22,8 +22,8 @@
  *
  * Records ("subjects"): project, robot (production unit), bug, ticket, client, enquiry, general.
  *
- * Who may send: founders, HR, leads (and lead powers), the super user (`updates.send`), and the team of the
- * project the record belongs to (they already see the client's contacts on that project). Others who can open
+ * Who may send: founders, HR, leads (and lead powers), the super user (`updates.send`), the person in charge
+ * of the project (or of an open ticket), and the team of the project the record belongs to (they already see the client's contacts on that project). Others who can open
  * the record see what was sent and by whom, without the phone numbers and addresses.
  *
  * Delivery itself is in src/messaging.js. In "link" mode the hub sends nothing: the record is kept, and the
@@ -92,13 +92,14 @@ function createClientUpdates({ db, config, requireUser, messenger = null, rawEnv
    */
   async function resolve(kind, id) {
     id = str(id, 80);
-    const base = { kind, id: id || null, ref: '', label: '', clientId: null, clientName: '', projectId: null, team: [], contacts: [] };
+    const base = { kind, id: id || null, ref: '', label: '', clientId: null, clientName: '', projectId: null, team: [], inCharge: [], contacts: [] };
     const withProject = async (out, projectId) => {
       if (!projectId) return out;
-      const p = await projects.findOne({ _id: projectId }, { projection: { ref: 1, name: 1, clientId: 1, team: 1, customer: 1 } });
+      const p = await projects.findOne({ _id: projectId }, { projection: { ref: 1, name: 1, clientId: 1, team: 1, customer: 1, inChargeId: 1 } });
       if (!p) return out;
       out.projectId = p._id;
       out.team = (p.team || []).map((m) => m.userId);
+      if (p.inChargeId) out.inCharge.push(p.inChargeId);
       if (!out.clientId && p.clientId) out.clientId = p.clientId;
       const cu = p.customer || {};
       addContact(out.contacts, { name: cu.contactName, role: 'Site contact', phone: cu.contactPhone, email: cu.contactEmail }, `${p.ref} site contact`);
@@ -123,9 +124,10 @@ function createClientUpdates({ db, config, requireUser, messenger = null, rawEnv
       const r = b.reporter || {};
       addContact(out.contacts, { name: r.name, role: r.company ? `Reported it · ${r.company}` : 'Reported it', phone: r.phone, email: r.email }, 'Bug reporter');
     } else if (kind === 'ticket') {
-      const t = await tickets.findOne({ $or: [{ _id: id }, { ref: id }] }, { projection: { ref: 1, title: 1, projectId: 1, linkIds: 1, subject: 1 } });
+      const t = await tickets.findOne({ $or: [{ _id: id }, { ref: id }] }, { projection: { ref: 1, title: 1, projectId: 1, linkIds: 1, subject: 1, ownerId: 1, status: 1 } });
       if (!t) return null;
-      out = { ...base, id: t._id, ref: t.ref, label: `${t.ref} · ${t.title}` };
+      // The ticket's person in charge sends updates on it while it is open (like their other powers).
+      out = { ...base, id: t._id, ref: t.ref, label: `${t.ref} · ${t.title}`, inCharge: t.ownerId && t.status !== 'closed' ? [t.ownerId] : [] };
       if (t.subject?.kind === 'client') out.clientId = t.subject.id;
       out = await withProject(out, t.projectId);
     } else if (kind === 'client') {
@@ -149,17 +151,17 @@ function createClientUpdates({ db, config, requireUser, messenger = null, rawEnv
   }
 
   const mayView = (u, s) => can(u, VIEW_PERM[s.kind]) || (s.kind !== 'general' && can(u, 'updates.send'));
-  /** Senders: updates.send, or the record's project team. */
-  const maySend = (u, s) => can(u, 'updates.send') || (!!s.projectId && s.team.includes(u._id));
+  /** Senders: updates.send, the person in charge (of the project, or of the ticket), or the record's project team. */
+  const maySend = (u, s) => can(u, 'updates.send') || (s.inCharge || []).includes(u._id) || (!!s.projectId && s.team.includes(u._id));
   const mayManageGroups = (u) => can(u, 'updates.send') || can(u, 'projects.log');
   /**
    * Saved groups hold the client's phone numbers, so the same rule as client contacts: managers see every group;
    * others the groups of clients whose projects they are on, and groups they made.
    */
-  async function groupFilter(u) {
+  async function groupFilter(u, alsoClientId = null) {
     if (can(u, 'updates.send')) return {};
     const mine = await projects.find({ 'team.userId': u._id }, { projection: { clientId: 1 } }).toArray();
-    const clientIds = [...new Set(mine.map((p) => p.clientId).filter(Boolean))];
+    const clientIds = [...new Set([...mine.map((p) => p.clientId), alsoClientId].filter(Boolean))];
     return { $or: [{ createdById: u._id }, ...(clientIds.length ? [{ clientId: { $in: clientIds } }] : [])] };
   }
   const mayEditGroup = (u, g) => can(u, 'updates.send') || g.createdById === u._id;
@@ -203,7 +205,7 @@ function createClientUpdates({ db, config, requireUser, messenger = null, rawEnv
     const s = await loadSubject(req, res, req.query.kind, req.query.id);
     if (!s) return;
     const sender = maySend(req.user, s);
-    const savedGroups = sender ? await groups.find(await groupFilter(req.user)).sort({ name: 1 }).limit(200).toArray() : [];
+    const savedGroups = sender ? await groups.find(await groupFilter(req.user, s.clientId)).sort({ name: 1 }).limit(200).toArray() : [];
     // The client's own groups first.
     savedGroups.sort((a, b) => (b.clientId === s.clientId && !!s.clientId) - (a.clientId === s.clientId && !!s.clientId) || a.name.localeCompare(b.name));
     const sentCount = await updates.countDocuments({ 'subject.kind': s.kind, 'subject.id': s.id });
@@ -399,7 +401,7 @@ function createClientUpdates({ db, config, requireUser, messenger = null, rawEnv
   async function loadUpdate(req, res) {
     const u = await updates.findOne({ $or: [{ _id: String(req.params.id) }, { ref: String(req.params.id).toUpperCase() }] });
     if (!u) { res.status(404).json({ error: 'Update not found' }); return null; }
-    const s = await resolve(u.subject.kind, u.subject.id) || { kind: u.subject.kind, id: u.subject.id, projectId: u.projectId, team: [] };
+    const s = await resolve(u.subject.kind, u.subject.id) || { kind: u.subject.kind, id: u.subject.id, projectId: u.projectId, team: [], inCharge: [] };
     if (!mayView(req.user, s)) { res.status(404).json({ error: 'Update not found' }); return null; }
     return { u, s, sender: maySend(req.user, s) };
   }

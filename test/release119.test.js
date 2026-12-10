@@ -129,10 +129,11 @@ test('outside: location is required and kept with the nearest place; far is flag
   const month = (await as(hr)('GET', '/attendance/month')).body.people.find((p) => p.user.name === 'Arjun');
   assert.strictEqual(month.totals.gps, 1);
   assert.strictEqual(month.totals.flagged, 1);
-  // The lead sees their team's locations; an employee sees only their own day.
+  // HR sees the locations; since 1.21 a lead no longer sees their team's attendance.
+  const hrBoard = (await as(hr)('GET', '/attendance/today')).body.board;
+  assert.strictEqual(hrBoard.find((o) => o.user.name === 'Ravi').location.place, 'Kumar Pharma, Pimpri');
   const leadBoard = (await as(lead)('GET', '/attendance/today')).body.board;
-  assert.strictEqual(leadBoard.find((o) => o.user.name === 'Ravi').location.place, 'Kumar Pharma, Pimpri');
-  assert.ok(!leadBoard.some((o) => o.user.name === 'Arjun'), 'other teams stay hidden');
+  assert.ok(!leadBoard.some((o) => o.user.name === 'Ravi' || o.user.name === 'Arjun'), 'attendance is private');
 
   // Office Wi-Fi down: an office check-in with the phone inside the office place is accepted as gps.
   const fallback = await as(lead, '157.32.9.9')('POST', '/attendance/check-in', { mode: 'office', location: { ...OFFICE, accuracy: 30 } });

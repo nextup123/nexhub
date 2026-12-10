@@ -122,6 +122,7 @@ function createProjects({ db, config, requireUser }) {
     delete out.searchText;
     if (!seesContact(p, u)) out.customer = { company: p.customer?.company || '', city: p.customer?.city || '', site: p.customer?.site || '' };
     out.canEdit = isManager(u);
+    out.inCharge = !!p.inChargeId && p.inChargeId === u._id;
     return out;
   }
   function entryView(e, u) {
@@ -215,6 +216,20 @@ function createProjects({ db, config, requireUser }) {
       if (p && !team.some((t) => t.userId === p._id)) team.push({ userId: p._id, name: p.name, role: str(m.role, 60) });
     }
     return { value: team.slice(0, 50) };
+  }
+
+  /**
+   * The project's person in charge (1.21): one person of the team who runs it on site. They send client
+   * updates on the project and its robots and tickets (src/clientUpdates.js). Not on the team yet: added to it.
+   * Returns { inChargeId, inChargeName, team } or { error }.
+   */
+  async function applyInCharge(rawId, team) {
+    const id = str(rawId, 60);
+    if (!id) return { inChargeId: null, inChargeName: '', team };
+    const u = await users.findOne({ _id: id, hidden: { $ne: true } });
+    if (!u || u.active === false) return { error: 'The person in charge must be an active person in the hub' };
+    const t = team.some((m) => m.userId === u._id) ? team : [...team, { userId: u._id, name: u.name, role: 'In charge' }];
+    return { inChargeId: u._id, inChargeName: u.name, team: t };
   }
 
   async function unitsOf(projectId) {
@@ -490,6 +505,11 @@ function createProjects({ db, config, requireUser }) {
     if (error) return res.status(400).json({ error });
     let team = [];
     if (b.team !== undefined) { const t = await normaliseTeam(b.team); if (t.error) return res.status(400).json({ error: t.error }); team = t.value; }
+    if (b.inChargeId !== undefined) {
+      const ic = await applyInCharge(b.inChargeId, team);
+      if (ic.error) return res.status(400).json({ error: ic.error });
+      team = ic.team; value.inChargeId = ic.inChargeId; value.inChargeName = ic.inChargeName;
+    }
     const r = await resolveClient(b, req.user);
     if (r.error) return res.status(400).json({ error: r.error });
     if (value.status === 'closed' && !value.closedOn) value.closedOn = value.goLiveDate || today();
@@ -590,11 +610,24 @@ function createProjects({ db, config, requireUser }) {
     const { value, error } = normaliseProject(b, true);
     if (error) return res.status(400).json({ error });
     if (b.team !== undefined) { const t = await normaliseTeam(b.team); if (t.error) return res.status(400).json({ error: t.error }); value.team = t.value; }
+    const changes = [];
+    {
+      // The person in charge: set, changed or cleared; taken off the team = no longer in charge.
+      const want = b.inChargeId !== undefined ? b.inChargeId : p.inChargeId;
+      const team = value.team || p.team || [];
+      const stillOn = !want || b.inChargeId !== undefined || team.some((m) => m.userId === want);
+      const ic = await applyInCharge(stillOn ? want : null, team);
+      if (ic.error) return res.status(400).json({ error: ic.error });
+      if ((ic.inChargeId || null) !== (p.inChargeId || null)) {
+        value.inChargeId = ic.inChargeId; value.inChargeName = ic.inChargeName;
+        changes.push(ic.inChargeId ? `In charge: ${ic.inChargeName}` : 'Nobody in charge');
+      }
+      if (ic.team !== team) value.team = ic.team;
+    }
     if (value.customer) {
       // Someone who cannot see the contact details must not wipe them by saving the rest.
       for (const k of ['contactName', 'contactPhone', 'contactEmail']) if (b.customer[k] === undefined) value.customer[k] = p.customer?.[k] || '';
     }
-    const changes = [];
     const r = await resolveClient(b, req.user);
     if (r.error) return res.status(400).json({ error: r.error });
     if (!r.unchanged) {

@@ -72,8 +72,18 @@ function createHr({ db, config, requireUser, publicUser, policy }) {
   /** People a lead (or an employee with lead powers) looks after: same team, not founders or HR, not themselves. */
   const isTeamMember = (lead, u) => !!lead.team && u.team === lead.team && u._id !== lead._id && !isTop(u);
 
-  /** Whose attendance and leave this person may see. */
+  /** Whose leave this person may see: everyone (founders, HR), their team (leads who approve it), or only their own. */
   async function scopeUsers(viewer) {
+    const all = await activeUsers();
+    if (can(viewer, 'attendance.all')) return all;
+    if (can(viewer, 'leave.approve_team') || can(viewer, 'attendance.team')) return all.filter((u) => u._id === viewer._id || isTeamMember(viewer, u));
+    return all.filter((u) => u._id === viewer._id);
+  }
+  /**
+   * Whose attendance this person may see (since 1.21, Dhirendra's rule): attendance is private. Founders, HR
+   * and the super user see everyone's; everybody else, leads and lead powers included, only their own.
+   */
+  async function attendanceUsers(viewer) {
     const all = await activeUsers();
     if (can(viewer, 'attendance.all')) return all;
     if (can(viewer, 'attendance.team')) return all.filter((u) => u._id === viewer._id || isTeamMember(viewer, u));
@@ -303,7 +313,7 @@ function createHr({ db, config, requireUser, publicUser, policy }) {
 
   router.get('/attendance/today', requireUser('attendance.self'), wrap(async (req, res) => {
     const today = D.todayIn(tz);
-    const people = (await scopeUsers(req.user)).filter((u) => tracksAttendance(u) || u._id === req.user._id);
+    const people = (await attendanceUsers(req.user)).filter((u) => tracksAttendance(u) || u._id === req.user._id);
     const rows = await grid(people, today, today);
     const mine = rows.find((r) => r.user._id === req.user._id);
     const exempt = !tracksAttendance(req.user);
@@ -323,7 +333,7 @@ function createHr({ db, config, requireUser, publicUser, policy }) {
   router.get('/attendance/month', requireUser('attendance.self'), wrap(async (req, res) => {
     const month = /^\d{4}-\d{2}$/.test(String(req.query.month)) ? String(req.query.month) : D.todayIn(tz).slice(0, 7);
     const { from, to } = D.monthRange(month);
-    let people = (await scopeUsers(req.user)).filter(tracksAttendance);
+    let people = (await attendanceUsers(req.user)).filter(tracksAttendance);
     if (req.query.userId) people = people.filter((u) => u._id === String(req.query.userId));
     if (req.query.team) people = people.filter((u) => u.team === String(req.query.team));
     const [rows, hol] = await Promise.all([grid(people, from, to), holidayMap(from, to)]);

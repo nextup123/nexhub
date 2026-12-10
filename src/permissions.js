@@ -6,7 +6,7 @@
  *
  *   founder   everything
  *   hr        everything a founder can do (since 1.13: HR got every founder power, including deletes)
- *   lead      runs a team: production, bug triage, website enquiries, their team's attendance and leave
+ *   lead      runs a team: production, bug triage, website enquiries, their team's leave (not attendance, since 1.21)
  *   inventory view + export: everyone; add, edit, import: founder, hr, lead; delete: founder
  *   employee  their own attendance and leave, the calendar, production (updates the stages given to them),
  *             projects (read, log problems, site visits and project events), bug reports (read and comment)
@@ -19,7 +19,7 @@
  *
  * Lead powers (since 1.13): founders, HR and the super user can give one employee lead powers (a person
  * who leads a team but keeps the Employee role). They then get every permission a lead has (create and run
- * projects, clients, production, assets, their team's attendance and leave) until the powers are taken back.
+ * projects, clients, production, assets, their team's leave) until the powers are taken back.
  * See POST /users/:id/lead-powers in src/auth.js.
  *
  * Personal data stays narrow: website enquiries (customer names, phones) are founder + lead only,
@@ -44,7 +44,7 @@ const PERMISSIONS = {
   'users.grant_lead': ['founder', 'hr'],     // give an employee lead powers, or take them back
   // attendance and leave
   'attendance.self': ALL,
-  'attendance.team': ['lead'],               // their own team
+  'attendance.team': [],                     // nobody since 1.21: attendance is private (only founders, HR, super user see others)
   'attendance.all': ['founder', 'hr'],
   'attendance.edit': ['founder', 'hr'],      // correct anyone's day
   'leave.self': ALL,
